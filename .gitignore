@@ -1,0 +1,19 @@
+# Binaries and build outputs
+/agentwal
+/bin/
+*.exe
+*.test
+*.out
+
+# Local run data and logs
+/data/
+*.wal
+
+# OS and editor files
+.DS_Store
+.vscode/
+.idea/
+
+# Go coverage / fuzz temp outputs
+coverage.txt
+coverage.html

@@ -1,0 +1,569 @@
+package engine
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"time"
+
+	"github.com/thisaruRasanjana/agentwal/internal/blobstore"
+	"github.com/thisaruRasanjana/agentwal/internal/eventlog"
+	"github.com/thisaruRasanjana/agentwal/internal/events"
+	"github.com/thisaruRasanjana/agentwal/internal/llm"
+	"github.com/thisaruRasanjana/agentwal/internal/state"
+	"github.com/thisaruRasanjana/agentwal/internal/tools"
+)
+
+const defaultBlobThreshold = 4096 // ~4 KiB per docs/ARCHITECTURE.md section 4
+
+// Config configures a run executed by the engine.
+type Config struct {
+	DataDir         string
+	RunID           string
+	Task            string
+	Agent           events.AgentConfig
+	Limits          events.Limits
+	SessionDeadline time.Duration
+	SyncMode        eventlog.SyncMode
+	SegmentBytes    int64
+	BlobThreshold   int
+	Provider        llm.Provider
+	Tools           *tools.Registry
+	Clock           func() time.Time
+}
+
+// RunResult summarizes the outcome of Run.
+type RunResult struct {
+	RunID     string
+	State     state.RunState
+	FinalText string
+}
+
+// EngineCallID returns the deterministic engine-assigned call ID for step and position.
+func EngineCallID(step, pos int) string {
+	return fmt.Sprintf("s%d-c%d", step, pos)
+}
+
+// IdempotencyKey derives a stable idempotency key from (runID, engineCallID).
+func IdempotencyKey(runID, callID string) string {
+	sum := sha256.Sum256([]byte(runID + "\x00" + callID))
+	return hex.EncodeToString(sum[:])
+}
+
+type storedAssistantPayload struct {
+	Text string `json:"text,omitempty"`
+}
+
+// Run creates a new run directory, writes meta.json atomically, appends RunStarted,
+// and executes the Fold -> Decide -> Effect loop until a terminal or paused state.
+func Run(ctx context.Context, cfg Config) (RunResult, error) {
+	if cfg.Provider == nil {
+		return RunResult{}, errors.New("engine: nil provider")
+	}
+	if cfg.Tools == nil {
+		cfg.Tools = tools.NewRegistry()
+	}
+	if cfg.BlobThreshold <= 0 {
+		cfg.BlobThreshold = defaultBlobThreshold
+	}
+	clock := cfg.Clock
+	if clock == nil {
+		clock = time.Now
+	}
+
+	runID := cfg.RunID
+	if runID == "" {
+		var err error
+		runID, err = newRunID()
+		if err != nil {
+			return RunResult{}, err
+		}
+	}
+
+	cfgHash, err := events.CanonicalHash(cfg.Agent)
+	if err != nil {
+		return RunResult{}, err
+	}
+
+	rDir := runDir(cfg.DataDir, runID)
+	bs, err := blobstore.Open(blobsDir(cfg.DataDir))
+	if err != nil {
+		return RunResult{}, err
+	}
+	if err := writeMetaAtomic(rDir, Meta{
+		RunID:      runID,
+		CreatedAt:  clock().UTC(),
+		ConfigHash: cfgHash,
+	}); err != nil {
+		return RunResult{}, err
+	}
+
+	wal, err := eventlog.Open(rDir, eventlog.Options{
+		RunID:        runID,
+		SyncMode:     cfg.SyncMode,
+		SegmentBytes: cfg.SegmentBytes,
+	})
+	if err != nil {
+		return RunResult{}, err
+	}
+	defer func() { _ = wal.Close() }()
+
+	e := &runner{
+		runID:         runID,
+		cfg:           cfg,
+		wal:           wal,
+		bs:            bs,
+		blobThreshold: cfg.BlobThreshold,
+		clock:         clock,
+	}
+
+	if err := e.appendEvent(events.RunStarted, events.RunStartedPayload{
+		Task:       cfg.Task,
+		Config:     cfg.Agent,
+		ConfigHash: cfgHash,
+		Limits:     cfg.Limits,
+	}, true); err != nil {
+		return RunResult{}, err
+	}
+
+	sessCtx := ctx
+	var cancel context.CancelFunc
+	if cfg.SessionDeadline > 0 {
+		sessCtx, cancel = context.WithTimeout(ctx, cfg.SessionDeadline)
+		defer cancel()
+	}
+
+	return e.loop(sessCtx)
+}
+
+type runner struct {
+	runID         string
+	cfg           Config
+	wal           eventlog.Log
+	bs            *blobstore.Store
+	blobThreshold int
+	clock         func() time.Time
+	seq           uint64
+}
+
+func (r *runner) loop(ctx context.Context) (RunResult, error) {
+	var finalText string
+	for {
+		recs, err := r.wal.Read(1)
+		if err != nil {
+			return RunResult{}, err
+		}
+		envs := make([]events.Envelope, 0, len(recs))
+		for _, rec := range recs {
+			env, err := events.Decode(rec.Payload)
+			if err != nil {
+				return RunResult{}, fmt.Errorf("engine: decode seq %d: %w", rec.Seq, err)
+			}
+			envs = append(envs, env)
+		}
+		st, err := state.Fold(envs)
+		if err != nil {
+			return RunResult{}, err
+		}
+		r.seq = st.LastSeq
+
+		act := state.Decide(st)
+		switch act.Kind {
+		case state.ActionWait:
+			return RunResult{RunID: r.runID, State: st, FinalText: finalText}, nil
+
+		case state.ActionCallLLM:
+			if err := r.doCallLLM(ctx, st); err != nil {
+				return RunResult{}, err
+			}
+
+		case state.ActionRunTools:
+			if err := r.doWriteIntents(act.ToolCalls); err != nil {
+				return RunResult{}, err
+			}
+
+		case state.ActionExecuteTools:
+			if err := r.doExecuteTools(ctx, act.ToolCalls); err != nil {
+				return RunResult{}, err
+			}
+
+		case state.ActionBudgetExceeded:
+			if err := r.appendEvent(events.BudgetExceeded, events.BudgetExceededPayload{
+				Kind:   act.BudgetKind,
+				Limit:  act.BudgetLimit,
+				Actual: act.BudgetActual,
+			}, true); err != nil {
+				return RunResult{}, err
+			}
+
+		case state.ActionFail:
+			if err := r.appendEvent(events.RunFailed, events.RunFailedPayload{
+				Reason: act.Reason,
+			}, true); err != nil {
+				return RunResult{}, err
+			}
+
+		case state.ActionFinish:
+			if len(st.Messages) > 0 {
+				last := st.Messages[len(st.Messages)-1]
+				raw, err := r.resolveRef(last.ContentRef)
+				if err != nil {
+					return RunResult{}, err
+				}
+				var ap storedAssistantPayload
+				if err := json.Unmarshal(raw, &ap); err == nil {
+					finalText = ap.Text
+				}
+			}
+			if err := r.appendEvent(events.RunCompleted, events.RunCompletedPayload{
+				FinalText: finalText,
+			}, true); err != nil {
+				return RunResult{}, err
+			}
+
+		default:
+			return RunResult{}, fmt.Errorf("engine: unsupported action %q", act.Kind)
+		}
+	}
+}
+
+func (r *runner) doCallLLM(ctx context.Context, st state.RunState) error {
+	step := st.Step + 1
+	if st.PendingLLM != nil {
+		step = st.PendingLLM.Step
+	}
+	req, err := r.buildLLMRequest(st)
+	if err != nil {
+		return err
+	}
+	reqHash, err := llm.RequestHash(req)
+	if err != nil {
+		return err
+	}
+	reqRaw, err := json.Marshal(req)
+	if err != nil {
+		return err
+	}
+	reqRef, err := r.storeRef(reqRaw)
+	if err != nil {
+		return err
+	}
+
+	if err := r.appendEvent(events.LLMRequested, events.LLMRequestedPayload{
+		Step:        step,
+		RequestHash: reqHash,
+		RequestRef:  reqRef,
+	}, true); err != nil {
+		return err
+	}
+
+	start := r.clock()
+	resp, err := r.cfg.Provider.Complete(ctx, req)
+	elapsed := r.clock().Sub(start).Milliseconds()
+
+	if err != nil {
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			return r.appendEvent(events.DeadlineExceeded, events.DeadlineExceededPayload{
+				DeadlineMS: r.cfg.SessionDeadline.Milliseconds(),
+			}, true)
+		}
+		var pe *llm.ProviderError
+		if errors.As(err, &pe) {
+			lat := pe.LatencyMS
+			if lat == 0 {
+				lat = elapsed
+			}
+			return r.appendEvent(events.LLMFailed, events.LLMFailedPayload{
+				Step:       step,
+				ErrorClass: pe.ErrorClass,
+				StatusCode: pe.StatusCode,
+				Attempts:   max(pe.Attempts, 1),
+				LatencyMS:  lat,
+				Retryable:  pe.Retryable,
+				Message:    pe.Message,
+			}, true)
+		}
+		return r.appendEvent(events.LLMFailed, events.LLMFailedPayload{
+			Step:       step,
+			ErrorClass: "provider_error",
+			Attempts:   1,
+			LatencyMS:  elapsed,
+			Retryable:  false,
+			Message:    err.Error(),
+		}, true)
+	}
+
+	respBody, err := json.Marshal(storedAssistantPayload{Text: resp.Text})
+	if err != nil {
+		return err
+	}
+	respRef, err := r.storeRef(respBody)
+	if err != nil {
+		return err
+	}
+
+	reqCalls := make([]events.RequestedToolCall, 0, len(resp.ToolCalls))
+	for pos, tc := range resp.ToolCalls {
+		args := tc.Args
+		if len(args) == 0 {
+			args = json.RawMessage(`{}`)
+		}
+		argsRef, err := r.storeRef(args)
+		if err != nil {
+			return err
+		}
+		reqCalls = append(reqCalls, events.RequestedToolCall{
+			CallID:         EngineCallID(step, pos),
+			ProviderCallID: tc.ProviderCallID,
+			Position:       pos,
+			ToolName:       tc.Name,
+			ArgsRef:        argsRef,
+		})
+	}
+
+	lat := resp.LatencyMS
+	if lat == 0 {
+		lat = elapsed
+	}
+	attempts := resp.Attempts
+	if attempts <= 0 {
+		attempts = 1
+	}
+
+	return r.appendEvent(events.LLMResponded, events.LLMRespondedPayload{
+		Step:         step,
+		ResponseRef:  respRef,
+		StopReason:   resp.StopReason,
+		InputTokens:  resp.InputTokens,
+		OutputTokens: resp.OutputTokens,
+		CostMicros:   resp.CostMicros,
+		LatencyMS:    lat,
+		Attempts:     attempts,
+		ToolCalls:    reqCalls,
+	}, true)
+}
+
+func (r *runner) doWriteIntents(planned []state.PlannedToolCall) error {
+	intents := make([]events.ToolCallIntent, 0, len(planned))
+	for _, p := range planned {
+		key := p.IdempotencyKey
+		if key == "" {
+			key = IdempotencyKey(r.runID, p.CallID)
+		}
+		attempt := p.Attempt
+		if attempt <= 0 {
+			attempt = 1
+		}
+		intents = append(intents, events.ToolCallIntent{
+			CallID:         p.CallID,
+			ProviderCallID: p.ProviderCallID,
+			Step:           p.Step,
+			Position:       p.Position,
+			ToolName:       p.ToolName,
+			ArgsRef:        p.ArgsRef,
+			EffectClass:    r.cfg.Tools.EffectClass(p.ToolName),
+			IdempotencyKey: key,
+			Attempt:        attempt,
+		})
+	}
+	// Single atomic CRC-framed batch record, synced before any tool executes.
+	return r.appendEvent(events.ToolCallIntended, events.ToolCallIntendedPayload{Calls: intents}, true)
+}
+
+func (r *runner) doExecuteTools(ctx context.Context, planned []state.PlannedToolCall) error {
+	for _, p := range planned {
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			return r.appendEvent(events.DeadlineExceeded, events.DeadlineExceededPayload{
+				DeadlineMS: r.cfg.SessionDeadline.Milliseconds(),
+			}, true)
+		}
+
+		argsRaw, err := r.resolveRef(p.ArgsRef)
+		if err != nil {
+			return err
+		}
+
+		tool, ok := r.cfg.Tools.Get(p.ToolName)
+		var res tools.Result
+		start := r.clock()
+		if !ok {
+			b, _ := json.Marshal(map[string]string{"error": fmt.Sprintf("unknown tool %q", p.ToolName)})
+			res = tools.Result{Content: b, IsError: true}
+		} else {
+			tCtx := ctx
+			var cancel context.CancelFunc
+			if timeout := tool.Spec().Timeout; timeout > 0 {
+				tCtx, cancel = context.WithTimeout(ctx, timeout)
+			}
+			execRes, execErr := tool.Execute(tCtx, tools.Call{
+				CallID:         p.CallID,
+				ProviderCallID: p.ProviderCallID,
+				Name:           p.ToolName,
+				Args:           argsRaw,
+				IdempotencyKey: p.IdempotencyKey,
+				Attempt:        p.Attempt,
+			})
+			if cancel != nil {
+				cancel()
+			}
+			if execErr != nil {
+				if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+					return r.appendEvent(events.DeadlineExceeded, events.DeadlineExceededPayload{
+						DeadlineMS: r.cfg.SessionDeadline.Milliseconds(),
+					}, true)
+				}
+				b, _ := json.Marshal(map[string]string{"error": execErr.Error()})
+				res = tools.Result{Content: b, IsError: true}
+			} else {
+				res = execRes
+			}
+		}
+		durMS := r.clock().Sub(start).Milliseconds()
+
+		content := res.Content
+		if len(content) == 0 {
+			content = json.RawMessage(`null`)
+		}
+		resRef, err := r.storeRef(content)
+		if err != nil {
+			return err
+		}
+
+		status := events.ToolStatusOK
+		if res.IsError {
+			status = events.ToolStatusError
+		}
+		if err := r.appendEvent(events.ToolCallFinished, events.ToolCallFinishedPayload{
+			CallID:     p.CallID,
+			Attempt:    p.Attempt,
+			Status:     status,
+			Retryable:  res.Retryable,
+			ResultRef:  resRef,
+			DurationMS: durMS,
+		}, true); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (r *runner) buildLLMRequest(st state.RunState) (llm.Request, error) {
+	specs := r.cfg.Tools.Specs()
+	llmTools := make([]llm.ToolSpec, 0, len(specs))
+	for _, s := range specs {
+		llmTools = append(llmTools, llm.ToolSpec{
+			Name:        s.Name,
+			Description: s.Description,
+			InputSchema: s.InputSchema,
+		})
+	}
+
+	msgs := make([]llm.Message, 0, len(st.Messages))
+	for _, m := range st.Messages {
+		lm := llm.Message{
+			Role:             m.Role,
+			Text:             m.Text,
+			ToolCallID:       m.CallID,
+			ToolName:         m.ToolName,
+			IsError:          m.IsError,
+			OperatorSupplied: m.OperatorSupplied,
+		}
+		if m.Role == "assistant" && (m.ContentRef.BlobRef != "" || len(m.ContentRef.Inline) > 0) {
+			raw, err := r.resolveRef(m.ContentRef)
+			if err != nil {
+				return llm.Request{}, err
+			}
+			var ap storedAssistantPayload
+			if err := json.Unmarshal(raw, &ap); err == nil {
+				lm.Text = ap.Text
+			}
+			for _, tc := range m.ToolCalls {
+				args, err := r.resolveRef(tc.ArgsRef)
+				if err != nil {
+					return llm.Request{}, err
+				}
+				lm.ToolCalls = append(lm.ToolCalls, llm.ToolCall{
+					ProviderCallID: tc.ProviderCallID,
+					Name:           tc.ToolName,
+					Args:           args,
+				})
+			}
+		}
+		if m.Role == "tool" && !m.OperatorSupplied && (m.ContentRef.BlobRef != "" || len(m.ContentRef.Inline) > 0) {
+			raw, err := r.resolveRef(m.ContentRef)
+			if err != nil {
+				return llm.Request{}, err
+			}
+			lm.Text = string(raw)
+		}
+		msgs = append(msgs, lm)
+	}
+
+	return llm.Request{
+		Model:          st.Config.Model,
+		SystemPrompt:   st.Config.SystemPrompt,
+		Messages:       msgs,
+		Tools:          llmTools,
+		TemperatureBPS: st.Config.TemperatureBPS,
+		MaxOutputToks:  st.Config.MaxOutputToks,
+	}, nil
+}
+
+// storeRef keeps small JSON payloads inline and durably writes larger payloads
+// to blobstore before returning the ContentRef (Invariant #3: Blob before event).
+func (r *runner) storeRef(raw []byte) (events.ContentRef, error) {
+	if len(raw) <= r.blobThreshold {
+		cp := make(json.RawMessage, len(raw))
+		copy(cp, raw)
+		return events.ContentRef{Inline: cp}, nil
+	}
+	ref, err := r.bs.Put(raw)
+	if err != nil {
+		return events.ContentRef{}, err
+	}
+	return events.ContentRef{BlobRef: string(ref)}, nil
+}
+
+func (r *runner) resolveRef(ref events.ContentRef) ([]byte, error) {
+	if ref.BlobRef != "" {
+		return r.bs.Get(blobstore.Ref(ref.BlobRef))
+	}
+	return ref.Inline, nil
+}
+
+func (r *runner) appendEvent(typ events.Type, payload any, syncNow bool) error {
+	env, err := events.NewEnvelope(r.seq+1, typ, r.clock().UTC(), payload)
+	if err != nil {
+		return err
+	}
+	raw, err := events.Encode(env)
+	if err != nil {
+		return err
+	}
+	seq, err := r.wal.Append(raw)
+	if err != nil {
+		return err
+	}
+	if seq != r.seq+1 {
+		return fmt.Errorf("engine: WAL assigned seq %d, expected %d", seq, r.seq+1)
+	}
+	if syncNow && r.cfg.SyncMode != eventlog.SyncAlways {
+		if err := r.wal.Sync(); err != nil {
+			return err
+		}
+	}
+	r.seq = seq
+	return nil
+}
+
+func newRunID() (string, error) {
+	var b [8]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", err
+	}
+	return "run-" + hex.EncodeToString(b[:]), nil
+}

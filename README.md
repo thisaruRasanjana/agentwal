@@ -8,7 +8,7 @@ A crash-safe durable execution engine for AI agents in Go.
 
 `agentwal` runs an LLM agent loop (model call → tool calls → repeat) while recording every step in an append-only, CRC32C-checksummed write-ahead log (WAL). A run can be killed at any instant and resumed without redoing completed work or blindly repeating side effects. The same log powers deterministic replay, run forking, diffing, and observability.
 
-> **Project status:** Early active development. M0 (scaffold/CI) and M1 (`internal/eventlog`) are merged on `main`. M2 (`internal/blobstore`, `internal/events`, `internal/state`) is built on branch `m2-events-state`. The engine, recovery crash matrix, Anthropic adapter, and CLI are planned (M3–M7).
+> **Project status:** Early active development. M0 (scaffold/CI), M1 (`internal/eventlog`), and M2 (`internal/blobstore`, `internal/events`, `internal/state`) are merged on `main`. M3 (engine happy path, scripted provider, built-in tools, `run`/`inspect`/`verify-log` CLI) is in progress on branch `m3-engine-happy`. Recovery crash matrix, Anthropic adapter, and replay/fork/diff are planned (M4–M7).
 
 ---
 
@@ -119,7 +119,7 @@ data/
 | --- | --- | --- |
 | **M0** | Scaffolding, `go.mod`, CI (`go vet`, `staticcheck`, `go test -race`), `AGENTS.md`, ADRs | Done (`main`) |
 | **M1** | `internal/eventlog`: framing, CRCs, tail repair, rotation, sync modes, `Verify`, fuzz targets | Done (`main`, PR #1) |
-| **M2** | `internal/blobstore`, `internal/events`, canonical JSON, `internal/state` reducer & import ban | Done (`m2-events-state` branch) |
+| **M2** | `internal/blobstore`, `internal/events`, canonical JSON, `internal/state` reducer & import ban | Done (`main`, PR #2) |
 | **M3** | Engine happy path, scripted provider, `calc` & `fs` tools, budgets, `run` & `inspect` CLI | Planned |
 | **M4** | Run lock, recovery by effect class, `ledger_append` proof tool, failpoints, crash matrix | Planned |
 | **M5** | Anthropic adapter, retries, YAML config, `resume`, `ls`, `resolve` | Planned |

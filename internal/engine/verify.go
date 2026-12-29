@@ -18,7 +18,14 @@ type VerifyRunReport struct {
 // LoadEnvelopes reads all valid envelopes for runID strictly read-only
 // (never creates, truncates, or deletes files, and takes no writer lock).
 func LoadEnvelopes(dataDir, runID string) ([]events.Envelope, error) {
-	recs, err := eventlog.ReadAll(runDir(dataDir, runID), eventlog.VerifyOptions{RunID: runID})
+	lockHeld, err := IsLocked(dataDir, runID)
+	if err != nil {
+		return nil, err
+	}
+	recs, err := eventlog.ReadAll(runDir(dataDir, runID), eventlog.VerifyOptions{
+		RunID:    runID,
+		LockHeld: lockHeld,
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -37,7 +44,14 @@ func LoadEnvelopes(dataDir, runID string) ([]events.Envelope, error) {
 // referenced blob's SHA-256 digest without taking a writer lock.
 func VerifyRun(dataDir, runID string) (VerifyRunReport, error) {
 	var rep VerifyRunReport
-	walRep, err := eventlog.Verify(runDir(dataDir, runID), eventlog.VerifyOptions{RunID: runID})
+	lockHeld, err := IsLocked(dataDir, runID)
+	if err != nil {
+		return rep, err
+	}
+	walRep, err := eventlog.Verify(runDir(dataDir, runID), eventlog.VerifyOptions{
+		RunID:    runID,
+		LockHeld: lockHeld,
+	})
 	rep.WAL = walRep
 	if err != nil {
 		return rep, err

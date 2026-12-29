@@ -102,6 +102,7 @@ func Resume(ctx context.Context, cfg ResumeConfig) (res RunResult, err error) {
 		bs:            bs,
 		blobThreshold: cfg.BlobThreshold,
 		clock:         clock,
+		parentCtx:     ctx,
 	}
 
 	recs, err := wal.Read(1)

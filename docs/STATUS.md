@@ -25,7 +25,7 @@
 ## Next
 
 1. Review & merge PR #3 (`m3-engine-happy` → `main`), then PR #4 (`m3-tool-allowlist`), then the M4a PR (`m4a-resume-lock`).
-2. **M4b:** `ledger_append` (`Reconcilable`), `Reconcile` backoff → `NeedsAttention`, `resolve` flow, retryable `ToolCallFinished` retry loop.
+2. **M4b:** `ledger_append` (`Reconcilable`), `Reconcile` backoff → `NeedsAttention`, persist/surface `needs_attention` so it is **visible after a restart and in `inspect`**, `resolve` flow, retryable `ToolCallFinished` retry loop.
 5. **M4c:** `internal/failpoint` hooks + subprocess crash matrix + 5-minute fuzz soak.
 6. **Before freezing log v1:** record provider-returned model ID on `LLMResponded` and `tool_version` on `ToolCallIntended`/`RequestedToolCall`.
 7. **M5:** implement secret redaction (ADR 0006) before Anthropic adapter, YAML config, `resume`, `ls`, `resolve`.

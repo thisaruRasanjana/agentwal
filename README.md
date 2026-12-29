@@ -8,7 +8,7 @@ A crash-safe durable execution engine for AI agents in Go.
 
 `agentwal` runs an LLM agent loop (model call → tool calls → repeat) while recording every step in an append-only, CRC32C-checksummed write-ahead log (WAL). A run can be killed at any instant and resumed without redoing completed work or blindly repeating side effects. The same log powers deterministic replay, run forking, diffing, and observability.
 
-> **Project status:** Early active development. M0 (scaffold/CI), M1 (`internal/eventlog`), and M2 (`internal/blobstore`, `internal/events`, `internal/state`) are merged on `main`. M3 (engine happy path, scripted provider, built-in tools, `run`/`inspect`/`verify-log` CLI) is in progress on branch `m3-engine-happy`. Recovery crash matrix, Anthropic adapter, and replay/fork/diff are planned (M4–M7).
+> **Project status:** Active development. M0 (scaffold/CI), M1 (`internal/eventlog`), and M2 (`internal/blobstore`, `internal/events`, `internal/state`) are merged on `main`. M3 (engine happy path, scripted provider, built-in tools, `run`/`inspect`/`verify-log` CLI) is ready for review on branch `m3-engine-happy`. Recovery/crash matrix, Anthropic adapter, replay/fork/diff, polish, and rules are planned (M4–M8).
 
 ---
 
@@ -120,11 +120,12 @@ data/
 | **M0** | Scaffolding, `go.mod`, CI (`go vet`, `staticcheck`, `go test -race`), `AGENTS.md`, ADRs | Done (`main`) |
 | **M1** | `internal/eventlog`: framing, CRCs, tail repair, rotation, sync modes, `Verify`, fuzz targets | Done (`main`, PR #1) |
 | **M2** | `internal/blobstore`, `internal/events`, canonical JSON, `internal/state` reducer & import ban | Done (`main`, PR #2) |
-| **M3** | Engine happy path, scripted provider, `calc` & `fs` tools, budgets, `run` & `inspect` CLI | Planned |
+| **M3** | Engine happy path, scripted provider, `calc` & `fs` tools, budgets, `run`/`inspect`/`verify-log` CLI | PR open (`m3-engine-happy`) |
 | **M4** | Run lock, recovery by effect class, `ledger_append` proof tool, failpoints, crash matrix | Planned |
-| **M5** | Anthropic adapter, retries, YAML config, `resume`, `ls`, `resolve` | Planned |
+| **M5** | Secret redaction (ADR 0006), Anthropic adapter, retries, YAML config, `resume`, `ls`, `resolve` | Planned |
 | **M6** | `replay` (verify & `--until`), `fork`, `diff` with CI exit codes | Planned |
 | **M7** | `stats`, sync-mode benchmarks, end-to-end crash/resume/fork/diff demo | Planned |
+| **M8** | Tool-call rules (`allow`, `block`, `require_approval`), live & post-run, rule-decision events | Planned |
 
 ---
 
@@ -149,7 +150,9 @@ go test -fuzz=FuzzReadArbitrary -fuzztime=1m ./internal/eventlog
 
 ---
 
-## Planned CLI (M3–M7)
+## CLI (M3–M8)
+
+With Go's stdlib `flag` parser, flags go **before** positional arguments (e.g., `agentwal inspect --json <run_id>`). Currently implemented in M3: `run` (scripted provider), `inspect`, and `verify-log`. The remaining commands are planned for M4–M8.
 
 ```sh
 agentwal run --config agent.yaml --task "<text>"
@@ -195,10 +198,13 @@ AGENTS.md            engineering rules and invariants for coding agents
 ## Documentation
 
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — full architecture specification and build plan
-- [AGENTS.md](AGENTS.md) — contributor and coding-agent rules
+- [docs/verification.md](docs/verification.md) — replay, comparison, and rules
+- [docs/STATUS.md](docs/STATUS.md) — current milestone status and next steps
+- [AGENTS.md](AGENTS.md) — engineering rules and invariants for coding agents
 - Architecture Decision Records (`docs/adr/`):
   - [0001: Clock-free `decide(state)` and per-session deadlines](docs/adr/0001-clock-free-decide-per-session-deadline.md)
   - [0002: Atomic batch tool intents](docs/adr/0002-atomic-batch-tool-intents.md)
   - [0003: Effect classes and fail-closed recovery](docs/adr/0003-effect-classes-and-fail-closed.md)
   - [0004: Engine-assigned call IDs](docs/adr/0004-engine-assigned-call-ids.md)
   - [0005: Canonical JSON hashing and recorded cost](docs/adr/0005-canonical-json-and-recorded-cost.md)
+  - [0006: Secret redaction before persistence](docs/adr/0006-secret-redaction-before-write.md)

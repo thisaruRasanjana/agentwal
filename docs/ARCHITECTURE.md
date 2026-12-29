@@ -91,6 +91,8 @@ data/
 
 The CRC is CRC32C (Castagnoli) over the payload. A reader rejects any length above a hard cap (for example 16 MiB) as corruption, so a flipped length bit cannot cause a giant allocation. A short read or CRC mismatch at the tail of the last segment is a torn write. The same thing anywhere else is corruption.
 
+> **Framing limitation:** In `[length u32 | crc32c u32 | payload]` framing, a bit flip in a middle record's `length` field inside the *last* segment that leaves `remaining < length <= MaxRecordSize` is byte-for-byte indistinguishable from a torn write of a larger record. Flips in non-last segments, segment headers, or middle-record CRCs/payloads are always fatal; length flips either fail loudly or truncate to a strictly valid prefix, never returning a damaged record.
+
 Each segment starts with a header: magic bytes, segment format version, run id, first seq, and its own CRC32C. Segments rotate at 64 MiB. Sequence numbers are contiguous from 1 across segments, and the reader verifies this.
 
 The payload in v1 is a JSON envelope with fields seq, type, schema\_version, ts and payload. `schema_version` is per event type and independent of the segment format version. JSON keeps logs inspectable with plain tools. ts is wall-clock time for humans only and is never read by the reducer. Binary encoding can replace JSON later behind the same interface.
@@ -106,9 +108,9 @@ The payload in v1 is a JSON envelope with fields seq, type, schema\_version, ts 
 - RunStarted: task, full agent config and its hash, model, limits. For forks: parent run id and fork seq.
 - RunResumed: marks the start of a new execution session after a crash, pause or NeedsAttention resolution (and starts a fresh session deadline).
 - LLMRequested: step, request hash, request blob ref.
-- LLMResponded: step, response blob ref, stop reason, token usage, computed cost, latency, provider attempt count.
+- LLMResponded: step, response blob ref, stop reason, token usage, computed cost, latency, provider attempt count. *(Before freezing log v1: also record the provider-returned model ID.)*
 - LLMFailed: step, error class, status code, attempts, latency, retryable flag. Exhausted transient retries leave the run resumable; a non-retryable error leads to RunFailed.
-- ToolCallIntended: one atomic batch record for all tool calls in a step (or a single-call record on retry). Each entry carries engine-assigned call id (from step and position), provider call id, step, tool name, args ref, effect class, idempotency key, attempt number.
+- ToolCallIntended: one atomic batch record for all tool calls in a step (or a single-call record on retry). Each entry carries engine-assigned call id (from step and position), provider call id, step, tool name, args ref, effect class, idempotency key, attempt number. *(Before freezing log v1: also record `tool_version`.)*
 - ToolCallFinished: call id, attempt, status (ok or error), retryable flag, reconciled flag (true if recovered via Reconcile, excluded from latency stats), result ref, duration.
 - ToolCallResolved: call id, operator decision (succeeded, failed, retry), and payload: for succeeded, required operator-supplied result text (passed to the model explicitly marked as operator-supplied); for failed, an error message; for retry, an override note (engine increments attempt and reuses the same idempotency key).
 - ForkPoint: marks where a forked run diverges from its parent and carries the override config and its hash.
@@ -205,7 +207,7 @@ agentwal verify-log <run>                           framing, header/record CRCs,
 agentwal stats <run>                                tokens, cost, latency
 ```
 
-Read-only commands (`inspect`, `ls`, `stats`, `verify-log`) take no writer lock. If the run lock is currently held, they treat a partial tail as an in-progress write rather than corruption, and `verify-log` explicitly reports the lock state.
+Read-only commands (`inspect`, `ls`, `stats`, `verify-log`) take no writer lock. If the run lock is currently held, they treat a partial tail as an in-progress write rather than corruption, and `verify-log` explicitly reports the lock state. Note: the Go stdlib `flag` parser requires flags **before** positional arguments (for example, `agentwal inspect --json <run_id>`).
 
 ```
 model: <model id>
@@ -295,6 +297,8 @@ The testing is the main selling point of this project. Budget at least as much e
 **M6 Replay, fork, diff.** Verify mode, --until, fork, diff with exit codes. Done when a fixture where only the prompt changed produces the correct first divergence.
 
 **M7 Polish.** stats, benchmarks, README with the architecture diagram, and a 60-second demo: run, kill, resume, replay, fork, diff.
+
+**M8 Rules.** Live and post-run tool-call rules (allow, block, require approval) with rule-decision events (rule ID, rule version, verdict, reason). Also see [ADR 0006](adr/0006-secret-redaction-before-write.md) for secret redaction required before M5 (real provider) or network/shell tools.
 
 ## 15. Working with agentic coding tools
 

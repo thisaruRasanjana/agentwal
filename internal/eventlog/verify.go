@@ -138,3 +138,110 @@ func Verify(dir string, opts VerifyOptions) (VerifyReport, error) {
 	rep.OK = true
 	return rep, nil
 }
+
+// ReadAll reads all valid records across all segments strictly read-only
+// (never creates, truncates, or deletes files, and takes no writer lock).
+// If opts.LockHeld is true and a partial tail is present on the last segment,
+// it returns the valid prefix read so far without error.
+func ReadAll(dir string, opts VerifyOptions) ([]Record, error) {
+	fs := opts.FS
+	if fs == nil {
+		fs = osFS{}
+	}
+	maxRec := opts.MaxRecordSize
+	if maxRec == 0 {
+		maxRec = DefaultMaxRecordSize
+	}
+
+	segs, err := listSegments(fs, dir)
+	if err != nil {
+		return nil, err
+	}
+	if len(segs) == 0 {
+		return nil, nil
+	}
+
+	expectedRunID := opts.RunID
+	expectedNextSeq := uint64(1)
+	var out []Record
+
+	for i, seg := range segs {
+		isLast := i == len(segs)-1
+		f, err := fs.OpenFile(seg.Path, os.O_RDONLY, 0o644)
+		if err != nil {
+			return nil, err
+		}
+		fi, err := f.Stat()
+		if err != nil {
+			closeErr := f.Close()
+			return nil, errors.Join(err, closeErr)
+		}
+		fileSize := fi.Size()
+
+		hdr, incomplete, err := decodeSegmentHeader(f, fileSize, expectedRunID)
+		if err != nil {
+			closeErr := f.Close()
+			return nil, errors.Join(fmt.Errorf("%s: %w", seg.Name, err), closeErr)
+		}
+		if incomplete {
+			closeErr := f.Close()
+			if closeErr != nil {
+				return nil, closeErr
+			}
+			if isLast && opts.LockHeld {
+				return out, nil
+			}
+			if isLast {
+				return out, fmt.Errorf("%w: incomplete trailing header in %s", ErrTornTail, seg.Name)
+			}
+			return nil, fmt.Errorf("%w: incomplete header in non-last segment %s", ErrCorrupt, seg.Name)
+		}
+		if expectedRunID == "" {
+			expectedRunID = hdr.RunID
+		}
+		if hdr.FirstSeq != expectedNextSeq {
+			closeErr := f.Close()
+			return nil, errors.Join(
+				fmt.Errorf("%w: segment %s starts at seq %d, expected %d", ErrSeqDiscontinuity, seg.Name, hdr.FirstSeq, expectedNextSeq),
+				closeErr,
+			)
+		}
+
+		validOff, count, torn, err := scanSegmentRecords(f, hdr.Size, fileSize, maxRec, isLast)
+		if err != nil {
+			closeErr := f.Close()
+			return nil, errors.Join(fmt.Errorf("%s: %w", seg.Name, err), closeErr)
+		}
+		off := hdr.Size
+		seq := hdr.FirstSeq
+		var hdrBuf [recordHeaderSize]byte
+		for j := uint64(0); j < count; j++ {
+			if _, err := f.ReadAt(hdrBuf[:], off); err != nil {
+				closeErr := f.Close()
+				return nil, errors.Join(err, closeErr)
+			}
+			length := binaryUint32LE(hdrBuf[0:4])
+			payload := make([]byte, length)
+			if length > 0 {
+				if _, err := f.ReadAt(payload, off+recordHeaderSize); err != nil {
+					closeErr := f.Close()
+					return nil, errors.Join(err, closeErr)
+				}
+			}
+			out = append(out, Record{Seq: seq, Payload: payload})
+			off += int64(recordHeaderSize) + int64(length)
+			seq++
+		}
+		if err := f.Close(); err != nil {
+			return nil, err
+		}
+		expectedNextSeq = seq
+		if torn {
+			if opts.LockHeld {
+				return out, nil
+			}
+			return out, fmt.Errorf("%w: %s at offset %d", ErrTornTail, seg.Name, validOff)
+		}
+	}
+	return out, nil
+}

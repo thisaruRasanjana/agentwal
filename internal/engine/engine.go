@@ -8,6 +8,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"time"
 
 	"github.com/thisaruRasanjana/agentwal/internal/blobstore"
@@ -19,6 +21,17 @@ import (
 )
 
 const defaultBlobThreshold = 4096 // ~4 KiB per docs/ARCHITECTURE.md section 4
+
+// ErrRunExists is returned by Run when the target run directory already exists.
+var ErrRunExists = errors.New("engine: run already exists")
+
+type errInDoubtTimeout struct {
+	callID string
+}
+
+func (e *errInDoubtTimeout) Error() string {
+	return fmt.Sprintf("engine: tool call %s timed out with unknown outcome", e.callID)
+}
 
 // Config configures a run executed by the engine.
 type Config struct {
@@ -91,6 +104,17 @@ func Run(ctx context.Context, cfg Config) (res RunResult, err error) {
 	}
 
 	rDir := runDir(cfg.DataDir, runID)
+	// Atomically claim the run directory before touching LOCK, meta.json, or WAL.
+	if err := os.MkdirAll(filepath.Dir(rDir), 0o755); err != nil {
+		return RunResult{}, err
+	}
+	if err := os.Mkdir(rDir, 0o755); err != nil {
+		if errors.Is(err, os.ErrExist) {
+			return RunResult{}, fmt.Errorf("%w: %s", ErrRunExists, runID)
+		}
+		return RunResult{}, err
+	}
+
 	lk, err := acquireRunLock(rDir)
 	if err != nil {
 		return RunResult{}, err
@@ -130,6 +154,7 @@ func Run(ctx context.Context, cfg Config) (res RunResult, err error) {
 		bs:            bs,
 		blobThreshold: cfg.BlobThreshold,
 		clock:         clock,
+		parentCtx:     ctx,
 	}
 
 	if err := e.appendEvent(events.RunStarted, events.RunStartedPayload{
@@ -158,6 +183,7 @@ type runner struct {
 	bs            *blobstore.Store
 	blobThreshold int
 	clock         func() time.Time
+	parentCtx     context.Context
 	seq           uint64
 }
 
@@ -199,6 +225,15 @@ func (r *runner) loop(ctx context.Context) (RunResult, error) {
 
 		case state.ActionExecuteTools:
 			if err := r.doExecuteTools(ctx, st.Config.Tools, act.ToolCalls); err != nil {
+				var toErr *errInDoubtTimeout
+				if errors.As(err, &toErr) {
+					ids := []string{toErr.callID}
+					return RunResult{
+						RunID:        r.runID,
+						State:        state.MarkInDoubt(st, ids),
+						InDoubtCalls: ids,
+					}, nil
+				}
 				return RunResult{}, err
 			}
 
@@ -279,11 +314,19 @@ func (r *runner) doCallLLM(ctx context.Context, st state.RunState) error {
 		}
 	}
 
+	if r.parentCtx != nil && r.parentCtx.Err() != nil {
+		return r.parentCtx.Err()
+	}
+
 	start := r.clock()
 	resp, err := r.cfg.Provider.Complete(ctx, req)
 	elapsed := r.clock().Sub(start).Milliseconds()
 
 	if err != nil {
+		if r.parentCtx != nil && r.parentCtx.Err() != nil {
+			// Leave LLMRequested pending so Resume can handle it cleanly.
+			return r.parentCtx.Err()
+		}
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
 			return r.appendEvent(events.DeadlineExceeded, events.DeadlineExceededPayload{
 				DeadlineMS: r.cfg.SessionDeadline.Milliseconds(),
@@ -403,6 +446,9 @@ func isToolAllowed(allowed []string, name string) bool {
 
 func (r *runner) doExecuteTools(ctx context.Context, allowedTools []string, planned []state.PlannedToolCall) error {
 	for _, p := range planned {
+		if r.parentCtx != nil && r.parentCtx.Err() != nil {
+			return r.parentCtx.Err()
+		}
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
 			return r.appendEvent(events.DeadlineExceeded, events.DeadlineExceededPayload{
 				DeadlineMS: r.cfg.SessionDeadline.Milliseconds(),
@@ -415,6 +461,7 @@ func (r *runner) doExecuteTools(ctx context.Context, allowedTools []string, plan
 		}
 
 		var res tools.Result
+		var toolTimedOut bool
 		start := r.clock()
 		if !isToolAllowed(allowedTools, p.ToolName) {
 			b, _ := json.Marshal(map[string]string{"error": fmt.Sprintf("tool %q is not allowed by run config", p.ToolName)})
@@ -436,15 +483,28 @@ func (r *runner) doExecuteTools(ctx context.Context, allowedTools []string, plan
 				IdempotencyKey: p.IdempotencyKey,
 				Attempt:        p.Attempt,
 			})
+			toolTimedOut = cancel != nil && errors.Is(tCtx.Err(), context.DeadlineExceeded)
 			if cancel != nil {
 				cancel()
 			}
-			if execErr != nil {
-				if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-					return r.appendEvent(events.DeadlineExceeded, events.DeadlineExceededPayload{
-						DeadlineMS: r.cfg.SessionDeadline.Milliseconds(),
-					}, true)
+			// Never record a cancelled/expired parent context as a tool failure.
+			if r.parentCtx != nil && r.parentCtx.Err() != nil {
+				return r.parentCtx.Err()
+			}
+			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+				return r.appendEvent(events.DeadlineExceeded, events.DeadlineExceededPayload{
+					DeadlineMS: r.cfg.SessionDeadline.Milliseconds(),
+				}, true)
+			}
+			if toolTimedOut {
+				recorded := events.NormalizeEffectClass(p.EffectClass)
+				live := r.cfg.Tools.EffectClass(p.ToolName)
+				if !isSafeAutoRetry(recorded) || !isSafeAutoRetry(live) {
+					// Unknown outcome: leave ToolCallIntended pending and stop for attention.
+					return &errInDoubtTimeout{callID: p.CallID}
 				}
+			}
+			if execErr != nil {
 				b, _ := json.Marshal(map[string]string{"error": execErr.Error()})
 				res = tools.Result{Content: b, IsError: true}
 			} else {

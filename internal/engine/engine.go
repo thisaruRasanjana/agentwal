@@ -36,11 +36,12 @@ type Config struct {
 	Clock           func() time.Time
 }
 
-// RunResult summarizes the outcome of Run.
+// RunResult summarizes the outcome of Run or Resume.
 type RunResult struct {
-	RunID     string
-	State     state.RunState
-	FinalText string
+	RunID        string
+	State        state.RunState
+	FinalText    string
+	InDoubtCalls []string
 }
 
 // EngineCallID returns the deterministic engine-assigned call ID for step and position.
@@ -60,7 +61,7 @@ type storedAssistantPayload struct {
 
 // Run creates a new run directory, writes meta.json atomically, appends RunStarted,
 // and executes the Fold -> Decide -> Effect loop until a terminal or paused state.
-func Run(ctx context.Context, cfg Config) (RunResult, error) {
+func Run(ctx context.Context, cfg Config) (res RunResult, err error) {
 	if cfg.Provider == nil {
 		return RunResult{}, errors.New("engine: nil provider")
 	}
@@ -90,6 +91,16 @@ func Run(ctx context.Context, cfg Config) (RunResult, error) {
 	}
 
 	rDir := runDir(cfg.DataDir, runID)
+	lk, err := acquireRunLock(rDir)
+	if err != nil {
+		return RunResult{}, err
+	}
+	defer func() {
+		if relErr := lk.Release(); relErr != nil && err == nil {
+			err = relErr
+		}
+	}()
+
 	bs, err := blobstore.Open(blobsDir(cfg.DataDir))
 	if err != nil {
 		return RunResult{}, err
@@ -253,12 +264,19 @@ func (r *runner) doCallLLM(ctx context.Context, st state.RunState) error {
 		return err
 	}
 
-	if err := r.appendEvent(events.LLMRequested, events.LLMRequestedPayload{
-		Step:        step,
-		RequestHash: reqHash,
-		RequestRef:  reqRef,
-	}, true); err != nil {
-		return err
+	if st.PendingLLM != nil {
+		if reqHash != st.PendingLLM.RequestHash {
+			return fmt.Errorf("%w: step %d: recomputed %s != logged %s",
+				ErrNondeterminism, step, reqHash, st.PendingLLM.RequestHash)
+		}
+	} else {
+		if err := r.appendEvent(events.LLMRequested, events.LLMRequestedPayload{
+			Step:        step,
+			RequestHash: reqHash,
+			RequestRef:  reqRef,
+		}, true); err != nil {
+			return err
+		}
 	}
 
 	start := r.clock()

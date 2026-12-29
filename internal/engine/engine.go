@@ -187,7 +187,7 @@ func (r *runner) loop(ctx context.Context) (RunResult, error) {
 			}
 
 		case state.ActionExecuteTools:
-			if err := r.doExecuteTools(ctx, act.ToolCalls); err != nil {
+			if err := r.doExecuteTools(ctx, st.Config.Tools, act.ToolCalls); err != nil {
 				return RunResult{}, err
 			}
 
@@ -374,7 +374,16 @@ func (r *runner) doWriteIntents(planned []state.PlannedToolCall) error {
 	return r.appendEvent(events.ToolCallIntended, events.ToolCallIntendedPayload{Calls: intents}, true)
 }
 
-func (r *runner) doExecuteTools(ctx context.Context, planned []state.PlannedToolCall) error {
+func isToolAllowed(allowed []string, name string) bool {
+	for _, a := range allowed {
+		if a == name {
+			return true
+		}
+	}
+	return false
+}
+
+func (r *runner) doExecuteTools(ctx context.Context, allowedTools []string, planned []state.PlannedToolCall) error {
 	for _, p := range planned {
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
 			return r.appendEvent(events.DeadlineExceeded, events.DeadlineExceededPayload{
@@ -387,10 +396,12 @@ func (r *runner) doExecuteTools(ctx context.Context, planned []state.PlannedTool
 			return err
 		}
 
-		tool, ok := r.cfg.Tools.Get(p.ToolName)
 		var res tools.Result
 		start := r.clock()
-		if !ok {
+		if !isToolAllowed(allowedTools, p.ToolName) {
+			b, _ := json.Marshal(map[string]string{"error": fmt.Sprintf("tool %q is not allowed by run config", p.ToolName)})
+			res = tools.Result{Content: b, IsError: true}
+		} else if tool, ok := r.cfg.Tools.Get(p.ToolName); !ok {
 			b, _ := json.Marshal(map[string]string{"error": fmt.Sprintf("unknown tool %q", p.ToolName)})
 			res = tools.Result{Content: b, IsError: true}
 		} else {
@@ -455,6 +466,9 @@ func (r *runner) buildLLMRequest(st state.RunState) (llm.Request, error) {
 	specs := r.cfg.Tools.Specs()
 	llmTools := make([]llm.ToolSpec, 0, len(specs))
 	for _, s := range specs {
+		if !isToolAllowed(st.Config.Tools, s.Name) {
+			continue
+		}
 		llmTools = append(llmTools, llm.ToolSpec{
 			Name:        s.Name,
 			Description: s.Description,

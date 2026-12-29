@@ -441,6 +441,22 @@ func (s RunState) hasInDoubtOrUnfinished() bool {
 	return false
 }
 
+// MarkInDoubt returns a copy of prev with the specified call IDs marked
+// CallInDoubt and Status set to StatusNeedsAttention.
+func MarkInDoubt(prev RunState, callIDs []string) RunState {
+	if len(callIDs) == 0 {
+		return prev
+	}
+	s := prev.Clone()
+	for _, id := range callIDs {
+		if cs, ok := s.Calls[id]; ok {
+			cs.Status = CallInDoubt
+		}
+	}
+	s.Status = StatusNeedsAttention
+	return s
+}
+
 // maybeFlushStepToolMessages appends tool result messages for the current step
 // ONLY once all calls in PendingStepCalls are terminal, ordered strictly by Position.
 func (s *RunState) maybeFlushStepToolMessages() {

@@ -11,10 +11,12 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/thisaruRasanjana/agentwal/internal/eventlog"
 	"github.com/thisaruRasanjana/agentwal/internal/events"
 	"github.com/thisaruRasanjana/agentwal/internal/failpoint"
 	"github.com/thisaruRasanjana/agentwal/internal/llm"
@@ -144,7 +146,7 @@ func TestCrashSubprocessHelper(t *testing.T) {
 
 	switch role {
 	case "run":
-		_, _ = Run(context.Background(), Config{
+		_, err := Run(context.Background(), Config{
 			DataDir:      dataDir,
 			RunID:        runID,
 			Task:         "crash matrix scenario",
@@ -155,8 +157,11 @@ func TestCrashSubprocessHelper(t *testing.T) {
 			Tools:        reg,
 			Sleep:        noSleep,
 		})
+		if err != nil {
+			t.Fatalf("child Run error: %v", err)
+		}
 	case "resume":
-		_, _ = Resume(context.Background(), ResumeConfig{
+		_, err := Resume(context.Background(), ResumeConfig{
 			DataDir:              dataDir,
 			RunID:                runID,
 			SegmentBytes:         400,
@@ -165,8 +170,11 @@ func TestCrashSubprocessHelper(t *testing.T) {
 			Tools:                reg,
 			Sleep:                noSleep,
 		})
+		if err != nil {
+			t.Fatalf("child Resume error: %v", err)
+		}
 	case "resolve":
-		_, _ = Resolve(ResolveConfig{
+		_, err := Resolve(ResolveConfig{
 			DataDir:      dataDir,
 			RunID:        runID,
 			CallID:       os.Getenv("AGENTWAL_CRASH_CALLID"),
@@ -175,12 +183,17 @@ func TestCrashSubprocessHelper(t *testing.T) {
 			ErrorMessage: "resolved failed from counter file",
 			SegmentBytes: 400,
 		})
+		if err != nil {
+			t.Fatalf("child Resolve error: %v", err)
+		}
 	default:
 		t.Fatalf("unknown role %q", role)
 	}
 }
 
-func runCrashChild(t *testing.T, env map[string]string) {
+// runCrashChild returns true if the child exited with failpoint.ExitCode (137),
+// false if it exited 0 normally, and fails the test on any other exit code.
+func runCrashChild(t *testing.T, env map[string]string) bool {
 	t.Helper()
 	cmd := exec.Command(os.Args[0], "-test.run=^TestCrashSubprocessHelper$")
 	cmd.Env = append([]string{}, os.Environ()...)
@@ -189,14 +202,15 @@ func runCrashChild(t *testing.T, env map[string]string) {
 	}
 	out, err := cmd.CombinedOutput()
 	if err == nil {
-		t.Fatalf("expected child process to crash with exit code %d at failpoint %q, but it exited 0\noutput:\n%s",
-			failpoint.ExitCode, env["AGENTWAL_FAILPOINT"], out)
+		return false
 	}
 	var exitErr *exec.ExitError
-	if !errors.As(err, &exitErr) || exitErr.ExitCode() != failpoint.ExitCode {
-		t.Fatalf("child exited with %v (want code %d) for failpoint %q\noutput:\n%s",
-			err, failpoint.ExitCode, env["AGENTWAL_FAILPOINT"], out)
+	if errors.As(err, &exitErr) && exitErr.ExitCode() == failpoint.ExitCode {
+		return true
 	}
+	t.Fatalf("child exited with %v (want 0 or %d) for failpoint %q hit %s\noutput:\n%s",
+		err, failpoint.ExitCode, env["AGENTWAL_FAILPOINT"], env["AGENTWAL_FAILPOINT_HIT"], out)
+	return false
 }
 
 func verifyCrashInvariants(t *testing.T, dataDir, runID, ledgerPath, amoPath string, res RunResult) {
@@ -219,47 +233,23 @@ func verifyCrashInvariants(t *testing.T, dataDir, runID, ledgerPath, amoPath str
 		t.Fatalf("unexpected final status %q (want completed or needs_attention)", res.State.Status)
 	}
 
-	// 3. Replaying the log twice gives the exact same RunState.
+	// 3. Replaying the log must match the exact RunState returned by Resume.
 	envs, err := LoadEnvelopes(dataDir, runID)
 	if err != nil {
 		t.Fatalf("LoadEnvelopes: %v", err)
 	}
-	f1, err := state.Fold(envs)
+	replayed, err := state.Fold(envs)
 	if err != nil {
-		t.Fatalf("fold 1: %v", err)
+		t.Fatalf("replay fold: %v", err)
 	}
-	f2, err := state.Fold(envs)
-	if err != nil {
-		t.Fatalf("fold 2: %v", err)
-	}
-	if !reflect.DeepEqual(f1, f2) {
-		t.Fatalf("double fold produced different RunState")
+	if !reflect.DeepEqual(replayed, res.State) {
+		t.Fatalf("replayed state != returned Resume state:\nreplayed: %+v\nreturned: %+v", replayed, res.State)
 	}
 
 	// 4. Ledger invariant: at most 1 entry per idempotency_key, and EXACTLY 1
 	//    if the log records a ledger_append call as succeeded (ToolCallFinished ok).
-	ledgerCounts := make(map[string]int)
-	rawLedger, lerr := os.ReadFile(ledgerPath)
-	if lerr == nil {
-		for _, line := range strings.Split(string(rawLedger), "\n") {
-			if strings.TrimSpace(line) == "" {
-				continue
-			}
-			var rec struct {
-				IdempotencyKey string `json:"idempotency_key"`
-			}
-			if err := json.Unmarshal([]byte(line), &rec); err != nil {
-				// Ignore a torn trailing line only if missing newline; Split handles it.
-				continue
-			}
-			ledgerCounts[rec.IdempotencyKey]++
-			if ledgerCounts[rec.IdempotencyKey] > 1 {
-				t.Fatalf("DUPLICATE ledger entry for key %s (%d entries)", rec.IdempotencyKey, ledgerCounts[rec.IdempotencyKey])
-			}
-		}
-	}
-	// Check raw newline termination for complete lines when checking exact count.
 	completeLedgerCounts := make(map[string]int)
+	rawLedger, lerr := os.ReadFile(ledgerPath)
 	if lerr == nil {
 		if idx := strings.LastIndexByte(string(rawLedger), '\n'); idx >= 0 {
 			for _, line := range strings.Split(string(rawLedger)[:idx], "\n") {
@@ -273,10 +263,13 @@ func verifyCrashInvariants(t *testing.T, dataDir, runID, ledgerPath, amoPath str
 					t.Fatalf("corrupt complete ledger line %q: %v", line, err)
 				}
 				completeLedgerCounts[rec.IdempotencyKey]++
+				if completeLedgerCounts[rec.IdempotencyKey] > 1 {
+					t.Fatalf("DUPLICATE ledger entry for key %s (%d entries)", rec.IdempotencyKey, completeLedgerCounts[rec.IdempotencyKey])
+				}
 			}
 		}
 	}
-	for id, cs := range f1.Calls {
+	for id, cs := range replayed.Calls {
 		if cs.ToolName == "ledger_append" && cs.Status == state.CallFinished && cs.ResultStatus == events.ToolStatusOK {
 			if got := completeLedgerCounts[cs.IdempotencyKey]; got != 1 {
 				t.Fatalf("ledger call %s succeeded in log, but complete ledger has %d entries (want exactly 1)", id, got)
@@ -290,7 +283,7 @@ func verifyCrashInvariants(t *testing.T, dataDir, runID, ledgerPath, amoPath str
 	if len(amoLines) > 1 {
 		t.Fatalf("AtMostOnce tool executed %d times (want <= 1): %v", len(amoLines), amoLines)
 	}
-	for id, cs := range f1.Calls {
+	for id, cs := range replayed.Calls {
 		if cs.ToolName == "amo_effect" && cs.Status == state.CallFinished && cs.ResultStatus == events.ToolStatusOK {
 			if len(amoLines) != 1 {
 				t.Fatalf("AtMostOnce call %s succeeded in log, but counter file has %d entries (want exactly 1)", id, len(amoLines))
@@ -325,6 +318,8 @@ func resolveAtMostOnceFromCounter(t *testing.T, dataDir, runID, callID, amoPath 
 }
 
 func TestCrashMatrixRunResumeAndResolve(t *testing.T) {
+	const maxHits = 100
+
 	runFailpoints := []string{
 		"mid_record_write",
 		"after_segment_rotate_before_header_sync",
@@ -339,62 +334,51 @@ func TestCrashMatrixRunResumeAndResolve(t *testing.T) {
 
 	for _, fp := range runFailpoints {
 		t.Run("run/"+fp, func(t *testing.T) {
-			root := t.TempDir()
-			dataDir := filepath.Join(root, "data")
-			workDir := filepath.Join(root, "work")
-			ledgerPath := filepath.Join(root, "effects.ledger")
-			amoPath := filepath.Join(root, "amo.count")
-			runID := "run-crash-" + fp
+			hits := 0
+			for hit := 1; hit <= maxHits; hit++ {
+				root := t.TempDir()
+				dataDir := filepath.Join(root, "data")
+				workDir := filepath.Join(root, "work")
+				ledgerPath := filepath.Join(root, "effects.ledger")
+				amoPath := filepath.Join(root, "amo.count")
+				runID := fmt.Sprintf("run-crash-%s-%d", fp, hit)
 
-			// Hit #4 writes a torn frame mid-run (after RunStarted + LLMRequested + LLMResponded).
-			runCrashChild(t, map[string]string{
-				"AGENTWAL_CRASH_ROLE":    "run",
-				"AGENTWAL_FAILPOINT":     fp,
-				"AGENTWAL_FAILPOINT_HIT": midRecordHit(fp),
-				"AGENTWAL_CRASH_DATA":    dataDir,
-				"AGENTWAL_CRASH_WORK":    workDir,
-				"AGENTWAL_CRASH_LEDGER":  ledgerPath,
-				"AGENTWAL_CRASH_AMO":     amoPath,
-				"AGENTWAL_CRASH_RUNID":   runID,
-			})
+				crashed := runCrashChild(t, map[string]string{
+					"AGENTWAL_CRASH_ROLE":    "run",
+					"AGENTWAL_FAILPOINT":     fp,
+					"AGENTWAL_FAILPOINT_HIT": strconv.Itoa(hit),
+					"AGENTWAL_CRASH_DATA":    dataDir,
+					"AGENTWAL_CRASH_WORK":    workDir,
+					"AGENTWAL_CRASH_LEDGER":  ledgerPath,
+					"AGENTWAL_CRASH_AMO":     amoPath,
+					"AGENTWAL_CRASH_RUNID":   runID,
+				})
+				if !crashed {
+					if hits == 0 {
+						t.Fatalf("failpoint run/%s never fired (0 hits)", fp)
+					}
+					t.Logf("run/%s: fired %d time(s)", fp, hits)
+					return
+				}
+				hits++
 
-			// Recover via Resume using the remaining responses aligned to the current step.
-			res := resumeCrashToEnd(t, dataDir, workDir, ledgerPath, amoPath, runID, crashProviderResponses())
-			verifyCrashInvariants(t, dataDir, runID, ledgerPath, amoPath, res)
+				res, noStart := resumeCrashToEnd(t, dataDir, workDir, ledgerPath, amoPath, runID, crashProviderResponses())
+				if noStart {
+					// Torn RunStarted (hit #1 of mid_record_write): verify nothing committed.
+					if fp != "mid_record_write" || hit != 1 {
+						t.Fatalf("unexpected ErrNoRunStarted at %s hit %d", fp, hit)
+					}
+					if len(readNonEmptyLines(t, ledgerPath)) != 0 || len(readNonEmptyLines(t, amoPath)) != 0 {
+						t.Fatalf("unexpected side effects after torn RunStarted")
+					}
+					continue
+				}
+				verifyCrashInvariants(t, dataDir, runID, ledgerPath, amoPath, res)
+			}
+			t.Fatalf("run/%s exceeded maxHits=%d", fp, maxHits)
 		})
 	}
 
-	// Extra check: mid_record_write on hit #1 (torn RunStarted) must be rejected by Resume with ErrNoRunStarted.
-	t.Run("run/mid_record_write_on_run_started", func(t *testing.T) {
-		root := t.TempDir()
-		dataDir := filepath.Join(root, "data")
-		workDir := filepath.Join(root, "work")
-		ledgerPath := filepath.Join(root, "effects.ledger")
-		amoPath := filepath.Join(root, "amo.count")
-		runID := "run-crash-torn-start"
-
-		runCrashChild(t, map[string]string{
-			"AGENTWAL_CRASH_ROLE":    "run",
-			"AGENTWAL_FAILPOINT":     "mid_record_write",
-			"AGENTWAL_FAILPOINT_HIT": "1",
-			"AGENTWAL_CRASH_DATA":    dataDir,
-			"AGENTWAL_CRASH_WORK":    workDir,
-			"AGENTWAL_CRASH_LEDGER":  ledgerPath,
-			"AGENTWAL_CRASH_AMO":     amoPath,
-			"AGENTWAL_CRASH_RUNID":   runID,
-		})
-
-		if _, err := Resume(context.Background(), ResumeConfig{
-			DataDir:  dataDir,
-			RunID:    runID,
-			Provider: llm.NewScriptedProvider(),
-			Tools:    crashRegistry(workDir, ledgerPath, amoPath),
-		}); !errors.Is(err, ErrNoRunStarted) {
-			t.Fatalf("Resume on torn RunStarted err = %v, want ErrNoRunStarted", err)
-		}
-	})
-
-	// Resume failpoints: seed an in-doubt ledger_append + AtMostOnce run.
 	resumeFailpoints := []string{
 		"after_run_resumed_before_recover",
 		"after_reconcile_before_result_append",
@@ -403,31 +387,46 @@ func TestCrashMatrixRunResumeAndResolve(t *testing.T) {
 	}
 	for _, fp := range resumeFailpoints {
 		t.Run("resume/"+fp, func(t *testing.T) {
-			root := t.TempDir()
-			dataDir := filepath.Join(root, "data")
-			workDir := filepath.Join(root, "work")
-			ledgerPath := filepath.Join(root, "effects.ledger")
-			amoPath := filepath.Join(root, "amo.count")
-			runID := "run-resume-crash-" + fp
+			hits := 0
+			for hit := 1; hit <= maxHits; hit++ {
+				root := t.TempDir()
+				dataDir := filepath.Join(root, "data")
+				workDir := filepath.Join(root, "work")
+				ledgerPath := filepath.Join(root, "effects.ledger")
+				amoPath := filepath.Join(root, "amo.count")
+				runID := fmt.Sprintf("run-resume-crash-%s-%d", fp, hit)
 
-			seedInDoubtLedgerAndAMO(t, dataDir, runID, ledgerPath, amoPath)
+				seedInDoubtLedgerAndAMO(t, dataDir, runID, ledgerPath, amoPath)
 
-			runCrashChild(t, map[string]string{
-				"AGENTWAL_CRASH_ROLE":   "resume",
-				"AGENTWAL_FAILPOINT":    fp,
-				"AGENTWAL_CRASH_DATA":   dataDir,
-				"AGENTWAL_CRASH_WORK":   workDir,
-				"AGENTWAL_CRASH_LEDGER": ledgerPath,
-				"AGENTWAL_CRASH_AMO":    amoPath,
-				"AGENTWAL_CRASH_RUNID":  runID,
-			})
+				crashed := runCrashChild(t, map[string]string{
+					"AGENTWAL_CRASH_ROLE":    "resume",
+					"AGENTWAL_FAILPOINT":     fp,
+					"AGENTWAL_FAILPOINT_HIT": strconv.Itoa(hit),
+					"AGENTWAL_CRASH_DATA":    dataDir,
+					"AGENTWAL_CRASH_WORK":    workDir,
+					"AGENTWAL_CRASH_LEDGER":  ledgerPath,
+					"AGENTWAL_CRASH_AMO":     amoPath,
+					"AGENTWAL_CRASH_RUNID":   runID,
+				})
+				if !crashed {
+					if hits == 0 {
+						t.Fatalf("failpoint resume/%s never fired (0 hits)", fp)
+					}
+					t.Logf("resume/%s: fired %d time(s)", fp, hits)
+					return
+				}
+				hits++
 
-			res := resumeCrashToEnd(t, dataDir, workDir, ledgerPath, amoPath, runID, seededFollowUpResponses())
-			verifyCrashInvariants(t, dataDir, runID, ledgerPath, amoPath, res)
+				res, noStart := resumeCrashToEnd(t, dataDir, workDir, ledgerPath, amoPath, runID, seededFollowUpResponses())
+				if noStart {
+					t.Fatalf("unexpected ErrNoRunStarted at resume/%s hit %d", fp, hit)
+				}
+				verifyCrashInvariants(t, dataDir, runID, ledgerPath, amoPath, res)
+			}
+			t.Fatalf("resume/%s exceeded maxHits=%d", fp, maxHits)
 		})
 	}
 
-	// Resolve failpoints: seed a persisted run_needs_attention run with amo_effect in doubt.
 	resolveFailpoints := []string{
 		"before_resolve_append",
 		"after_resolve_append_before_sync",
@@ -435,78 +434,118 @@ func TestCrashMatrixRunResumeAndResolve(t *testing.T) {
 	}
 	for _, fp := range resolveFailpoints {
 		t.Run("resolve/"+fp, func(t *testing.T) {
-			root := t.TempDir()
-			dataDir := filepath.Join(root, "data")
-			workDir := filepath.Join(root, "work")
-			ledgerPath := filepath.Join(root, "effects.ledger")
-			amoPath := filepath.Join(root, "amo.count")
-			runID := "run-resolve-crash-" + fp
+			hits := 0
+			for hit := 1; hit <= maxHits; hit++ {
+				root := t.TempDir()
+				dataDir := filepath.Join(root, "data")
+				workDir := filepath.Join(root, "work")
+				ledgerPath := filepath.Join(root, "effects.ledger")
+				amoPath := filepath.Join(root, "amo.count")
+				runID := fmt.Sprintf("run-resolve-crash-%s-%d", fp, hit)
 
-			seedPersistedNeedsAttention(t, dataDir, runID, amoPath, true)
+				seedPersistedNeedsAttention(t, dataDir, runID, amoPath, true)
 
-			runCrashChild(t, map[string]string{
-				"AGENTWAL_CRASH_ROLE":     "resolve",
-				"AGENTWAL_FAILPOINT":      fp,
-				"AGENTWAL_CRASH_DATA":     dataDir,
-				"AGENTWAL_CRASH_WORK":     workDir,
-				"AGENTWAL_CRASH_LEDGER":   ledgerPath,
-				"AGENTWAL_CRASH_AMO":      amoPath,
-				"AGENTWAL_CRASH_RUNID":    runID,
-				"AGENTWAL_CRASH_CALLID":   "s1-c0",
-				"AGENTWAL_CRASH_DECISION": events.ResolveSucceeded,
-			})
+				crashed := runCrashChild(t, map[string]string{
+					"AGENTWAL_CRASH_ROLE":     "resolve",
+					"AGENTWAL_FAILPOINT":      fp,
+					"AGENTWAL_FAILPOINT_HIT":  strconv.Itoa(hit),
+					"AGENTWAL_CRASH_DATA":     dataDir,
+					"AGENTWAL_CRASH_WORK":     workDir,
+					"AGENTWAL_CRASH_LEDGER":   ledgerPath,
+					"AGENTWAL_CRASH_AMO":      amoPath,
+					"AGENTWAL_CRASH_RUNID":    runID,
+					"AGENTWAL_CRASH_CALLID":   "s1-c0",
+					"AGENTWAL_CRASH_DECISION": events.ResolveSucceeded,
+				})
+				if !crashed {
+					if hits == 0 {
+						t.Fatalf("failpoint resolve/%s never fired (0 hits)", fp)
+					}
+					t.Logf("resolve/%s: fired %d time(s)", fp, hits)
+					return
+				}
+				hits++
 
-			res := resumeCrashToEnd(t, dataDir, workDir, ledgerPath, amoPath, runID, seededFollowUpResponses())
-			verifyCrashInvariants(t, dataDir, runID, ledgerPath, amoPath, res)
+				res, noStart := resumeCrashToEnd(t, dataDir, workDir, ledgerPath, amoPath, runID, seededFollowUpResponses())
+				if noStart {
+					t.Fatalf("unexpected ErrNoRunStarted at resolve/%s hit %d", fp, hit)
+				}
+				verifyCrashInvariants(t, dataDir, runID, ledgerPath, amoPath, res)
+			}
+			t.Fatalf("resolve/%s exceeded maxHits=%d", fp, maxHits)
 		})
 	}
 }
 
-func midRecordHit(fp string) string {
-	if fp == "mid_record_write" {
-		return "4"
+// repairTornTailIfNeeded repairs a torn tail or incomplete trailing segment
+// header via eventlog.Open before reading envelopes. Any non-torn-tail error
+// fails the test loudly.
+func repairTornTailIfNeeded(t *testing.T, dataDir, runID string) []events.Envelope {
+	t.Helper()
+	envs, err := LoadEnvelopes(dataDir, runID)
+	if err == nil {
+		return envs
 	}
-	return "1"
+	if !errors.Is(err, eventlog.ErrTornTail) {
+		t.Fatalf("LoadEnvelopes failed with non-torn-tail error: %v", err)
+	}
+	// Repair torn tail using eventlog.Open, then close and reload cleanly.
+	wal, oerr := eventlog.Open(runDir(dataDir, runID), eventlog.Options{
+		RunID:        runID,
+		SegmentBytes: 400,
+		SyncMode:     eventlog.SyncAlways,
+	})
+	if oerr != nil {
+		t.Fatalf("eventlog.Open repair failed: %v", oerr)
+	}
+	if cerr := wal.Close(); cerr != nil {
+		t.Fatalf("close after repair failed: %v", cerr)
+	}
+	repaired, rerr := LoadEnvelopes(dataDir, runID)
+	if rerr != nil {
+		t.Fatalf("LoadEnvelopes after tail repair failed: %v", rerr)
+	}
+	return repaired
 }
 
-func seededFollowUpResponses() []llm.Response {
-	// Step 1 already contains amo_effect in the seeded log, so resume only needs end_turn.
-	return []llm.Response{
-		{Text: "seeded unused", StopReason: "end_turn"},
-		{Text: "done after recovery", StopReason: "end_turn"},
-	}
-}
-
-func resumeCrashToEnd(t *testing.T, dataDir, workDir, ledgerPath, amoPath, runID string, all []llm.Response) RunResult {
+func resumeCrashToEnd(t *testing.T, dataDir, workDir, ledgerPath, amoPath, runID string, all []llm.Response) (RunResult, bool) {
 	t.Helper()
 	reg := crashRegistry(workDir, ledgerPath, amoPath)
 	noSleep := func(context.Context, time.Duration) error { return nil }
 
 	for i := 0; i < 6; i++ {
-		// Determine which scripted response matches the run's current step.
-		envs, err := LoadEnvelopes(dataDir, runID)
-		if err != nil && !errors.Is(err, ErrNoRunStarted) {
-			// If torn tail caused ErrTornTail, Resume repairs it before folding.
-			envs = nil
-		}
-		startIdx := 0
-		if len(envs) > 0 {
-			st, ferr := state.Fold(envs)
-			if ferr == nil {
-				if st.Status == state.StatusCompleted {
-					return RunResult{RunID: runID, State: st}
-				}
-				startIdx = st.Step
-				if st.PendingLLM != nil {
-					startIdx = st.PendingLLM.Step - 1
-				}
-				if startIdx < 0 {
-					startIdx = 0
-				}
-				if startIdx > len(all) {
-					startIdx = len(all)
-				}
+		envs := repairTornTailIfNeeded(t, dataDir, runID)
+		if len(envs) == 0 || envs[0].Type != events.RunStarted {
+			// Confirm Resume explicitly rejects a log with no run_started.
+			if _, err := Resume(context.Background(), ResumeConfig{
+				DataDir:      dataDir,
+				RunID:        runID,
+				SegmentBytes: 400,
+				Provider:     llm.NewScriptedProvider(),
+				Tools:        reg,
+				Sleep:        noSleep,
+			}); !errors.Is(err, ErrNoRunStarted) {
+				t.Fatalf("expected ErrNoRunStarted on empty/no-start log, got %v", err)
 			}
+			return RunResult{}, true
+		}
+
+		st, ferr := state.Fold(envs)
+		if ferr != nil {
+			t.Fatalf("state.Fold failed: %v", ferr)
+		}
+		if st.Status == state.StatusCompleted {
+			return RunResult{RunID: runID, State: st}, false
+		}
+		startIdx := st.Step
+		if st.PendingLLM != nil {
+			startIdx = st.PendingLLM.Step - 1
+		}
+		if startIdx < 0 {
+			startIdx = 0
+		}
+		if startIdx > len(all) {
+			startIdx = len(all)
 		}
 
 		res, err := Resume(context.Background(), ResumeConfig{
@@ -518,30 +557,11 @@ func resumeCrashToEnd(t *testing.T, dataDir, workDir, ledgerPath, amoPath, runID
 			Tools:                reg,
 			Sleep:                noSleep,
 		})
-		if errors.Is(err, ErrNoRunStarted) {
-			// Crash happened before RunStarted became durable; start fresh isn't needed—
-			// verify nothing corrupt was left and return an empty check result via Run.
-			_, rerr := Run(context.Background(), Config{
-				DataDir:      dataDir,
-				RunID:        runID + "-retry",
-				Task:         "crash matrix scenario",
-				Agent:        crashAgentConfig(),
-				Limits:       events.Limits{MaxSteps: 10},
-				SegmentBytes: 400,
-				Provider:     crashProvider(),
-				Tools:        reg,
-				Sleep:        noSleep,
-			})
-			if rerr != nil {
-				t.Fatalf("fresh run after pre-start crash: %v", rerr)
-			}
-			t.Fatalf("unexpected pre-RunStarted crash in crash matrix")
-		}
 		if err != nil {
 			t.Fatalf("resume attempt %d failed: %v", i+1, err)
 		}
 		if res.State.Status == state.StatusCompleted {
-			return res
+			return res, false
 		}
 		if res.State.Status == state.StatusNeedsAttention {
 			if len(res.InDoubtCalls) == 0 {
@@ -557,10 +577,10 @@ func resumeCrashToEnd(t *testing.T, dataDir, workDir, ledgerPath, amoPath, runID
 			}
 			continue
 		}
-		return res
+		return res, false
 	}
 	t.Fatalf("resume loop did not converge for %s", runID)
-	return RunResult{}
+	return RunResult{}, false
 }
 
 func crashProviderResponses() []llm.Response {
@@ -569,6 +589,14 @@ func crashProviderResponses() []llm.Response {
 		mustScriptResp(p),
 		mustScriptResp(p),
 		mustScriptResp(p),
+	}
+}
+
+func seededFollowUpResponses() []llm.Response {
+	// Step 1 already contains amo_effect in the seeded log, so resume only needs end_turn.
+	return []llm.Response{
+		{Text: "seeded unused", StopReason: "end_turn"},
+		{Text: "done after recovery", StopReason: "end_turn"},
 	}
 }
 
@@ -587,7 +615,6 @@ func seedInDoubtLedgerAndAMO(t *testing.T, dataDir, runID, ledgerPath, amoPath s
 	key0 := IdempotencyKey(runID, "s1-c0")
 	key1 := IdempotencyKey(runID, "s1-c1")
 
-	// Pre-commit ledger entry so Reconcile finds it.
 	lt := tools.NewLedgerAppendTool(ledgerPath)
 	if _, err := lt.Execute(context.Background(), tools.Call{
 		CallID:         "s1-c0",
@@ -598,7 +625,6 @@ func seedInDoubtLedgerAndAMO(t *testing.T, dataDir, runID, ledgerPath, amoPath s
 	}); err != nil {
 		t.Fatalf("pre-commit ledger: %v", err)
 	}
-	// Pre-commit amo_effect once so counter has 1 entry.
 	at := &crashAtMostOnceTool{counterPath: amoPath}
 	if _, err := at.Execute(context.Background(), tools.Call{
 		CallID:         "s1-c1",

@@ -22,6 +22,7 @@ type blockingTool struct {
 	timeout time.Duration
 	calls   atomic.Int32
 	swallow bool // if true, returns Result{IsError:true} with nil error when ctx expires
+	started chan struct{}
 }
 
 func (b *blockingTool) Spec() tools.Spec {
@@ -35,6 +36,13 @@ func (b *blockingTool) Spec() tools.Spec {
 
 func (b *blockingTool) Execute(ctx context.Context, _ tools.Call) (tools.Result, error) {
 	b.calls.Add(1)
+	if b.started != nil {
+		select {
+		case <-b.started:
+		default:
+			close(b.started)
+		}
+	}
 	<-ctx.Done()
 	if b.swallow {
 		return tools.Result{Content: json.RawMessage(`{"error":"timed out"}`), IsError: true}, nil
@@ -149,36 +157,58 @@ func TestParentContextCancelAndDeadlineLeaveLLMAndToolPending(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			dataDir := filepath.Join(t.TempDir(), "data")
 			runID := "run-" + tc.name
-			var ctx context.Context
-			var cancel context.CancelFunc
-			if tc.cancel {
-				ctx, cancel = context.WithCancel(context.Background())
-				go func() {
-					time.Sleep(30 * time.Millisecond)
-					cancel()
-				}()
-			} else {
-				ctx, cancel = context.WithTimeout(context.Background(), 30*time.Millisecond)
-				defer cancel()
-			}
-
-			bt := &blockingTool{name: "slow_tool", effect: events.EffectPure, swallow: tc.swallow}
+			started := make(chan struct{})
+			bt := &blockingTool{name: "slow_tool", effect: events.EffectPure, swallow: tc.swallow, started: started}
 			reg := tools.NewRegistry()
 			_ = reg.Register(bt)
-			p := llm.NewScriptedProvider(llm.Response{
-				Text:       "calling slow",
-				StopReason: "tool_use",
-				ToolCalls:  []llm.ToolCall{{Name: "slow_tool", Args: json.RawMessage(`{}`)}},
-			})
 
-			_, err := Run(ctx, Config{
-				DataDir:  dataDir,
-				RunID:    runID,
-				Task:     tc.name,
-				Agent:    events.AgentConfig{Model: "m1", Tools: []string{"slow_tool"}},
-				Provider: p,
-				Tools:    reg,
-			})
+			var err error
+			if tc.cancel {
+				ctx, cancel := context.WithCancel(context.Background())
+				go func() {
+					<-started
+					cancel()
+				}()
+				p := llm.NewScriptedProvider(llm.Response{
+					Text:       "calling slow",
+					StopReason: "tool_use",
+					ToolCalls:  []llm.ToolCall{{Name: "slow_tool", Args: json.RawMessage(`{}`)}},
+				})
+				_, err = Run(ctx, Config{
+					DataDir:  dataDir,
+					RunID:    runID,
+					Task:     tc.name,
+					Agent:    events.AgentConfig{Model: "m1", Tools: []string{"slow_tool"}},
+					Provider: p,
+					Tools:    reg,
+				})
+			} else {
+				// Seed up through durable ToolCallIntended so the parent deadline
+				// always fires during tool execution even on slow-fsync CI runners.
+				agentCfg := events.AgentConfig{Model: "m1", Tools: []string{"slow_tool"}}
+				cfgHash, _ := events.CanonicalHash(agentCfg)
+				seedRun(t, dataDir, runID, agentCfg,
+					mustEvent(t, 1, events.RunStarted, events.RunStartedPayload{Task: tc.name, Config: agentCfg, ConfigHash: cfgHash}),
+					mustEvent(t, 2, events.LLMRequested, events.LLMRequestedPayload{Step: 1, RequestHash: "r1", RequestRef: events.InlineRef(`{}`)}),
+					mustEvent(t, 3, events.LLMResponded, events.LLMRespondedPayload{
+						Step:        1,
+						ResponseRef: events.InlineRef(`{"text":"calling slow"}`),
+						StopReason:  "tool_use",
+						ToolCalls:   []events.RequestedToolCall{{CallID: "s1-c0", Position: 0, ToolName: "slow_tool", ArgsRef: events.InlineRef(`{}`)}},
+					}),
+					mustEvent(t, 4, events.ToolCallIntended, events.ToolCallIntendedPayload{
+						Calls: []events.ToolCallIntent{{CallID: "s1-c0", Step: 1, Position: 0, ToolName: "slow_tool", ArgsRef: events.InlineRef(`{}`), EffectClass: events.EffectPure, IdempotencyKey: IdempotencyKey(runID, "s1-c0"), Attempt: 1}},
+					}),
+				)
+				ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+				defer cancel()
+				_, err = Resume(ctx, ResumeConfig{
+					DataDir:  dataDir,
+					RunID:    runID,
+					Provider: llm.NewScriptedProvider(),
+					Tools:    reg,
+				})
+			}
 			if !errors.Is(err, tc.wantErr) {
 				t.Fatalf("err = %v, want %v", err, tc.wantErr)
 			}

@@ -25,3 +25,6 @@ jobs:
 
       - name: go test -race
         run: go test -race ./...
+
+      - name: go test -tags failpoints -race
+        run: go test -tags failpoints -race ./...

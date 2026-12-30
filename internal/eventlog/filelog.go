@@ -8,6 +8,8 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+
+	"github.com/thisaruRasanjana/agentwal/internal/failpoint"
 )
 
 // FileLog is a durable, append-only, segmented WAL backed by an FS.
@@ -239,6 +241,11 @@ func (l *FileLog) createSegment(num uint64, firstSeq uint64) error {
 		return err
 	}
 	hdr := encodeSegmentHeader(l.runID, firstSeq)
+	if num > 1 {
+		failpoint.HitFunc("after_segment_rotate_before_header_sync", func() {
+			_ = writeAll(f, hdr[:len(hdr)/2])
+		})
+	}
 	if err := writeAll(f, hdr); err != nil {
 		closeErr := f.Close()
 		l.fatalErr = fmt.Errorf("%w: write segment header: %v", ErrFatal, errors.Join(err, closeErr))
@@ -300,6 +307,9 @@ func (l *FileLog) Append(payload []byte) (uint64, error) {
 		}
 	}
 
+	failpoint.HitFunc("mid_record_write", func() {
+		_ = writeAll(l.active, frame[:len(frame)/2])
+	})
 	if err := writeAll(l.active, frame); err != nil {
 		// A partial write leaves a damaged tail; poison the handle so recovery
 		// reopens and truncates cleanly instead of appending after garbage.
@@ -310,6 +320,15 @@ func (l *FileLog) Append(payload []byte) (uint64, error) {
 	seq := l.nextSeq
 	l.nextSeq++
 	l.activeSize += int64(len(frame))
+
+	switch failpoint.PendingEvent() {
+	case "intent":
+		failpoint.Hit("before_intent_sync")
+	case "result":
+		failpoint.Hit("after_result_append_before_sync")
+	case "resolve":
+		failpoint.Hit("after_resolve_append_before_sync")
+	}
 
 	if l.syncMode == SyncAlways {
 		if err := l.syncLocked(); err != nil {

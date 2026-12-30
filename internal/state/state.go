@@ -296,6 +296,9 @@ func Apply(prev RunState, env events.Envelope) (RunState, error) {
 			cs.NextAttempt = intent.Attempt
 			cs.Status = CallIntended
 		}
+		if s.Status == StatusNeedsAttention && !s.hasInDoubtOrUnfinished() {
+			s.Status = StatusRunning
+		}
 		return s, nil
 
 	case events.ToolCallFinished:
@@ -308,11 +311,18 @@ func Apply(prev RunState, env events.Envelope) (RunState, error) {
 			return prev, fmt.Errorf("unknown tool call %q", p.CallID)
 		}
 		cs.Attempt = p.Attempt
+		cs.NextAttempt = p.Attempt
+		if p.Retryable {
+			cs.NextAttempt = p.Attempt + 1
+		}
 		cs.ResultStatus = p.Status
 		cs.Retryable = p.Retryable
 		cs.Reconciled = p.Reconciled
 		cs.ResultRef = p.ResultRef
 		cs.Status = CallFinished
+		if s.Status == StatusNeedsAttention && !s.hasInDoubtOrUnfinished() {
+			s.Status = StatusRunning
+		}
 		s.maybeFlushStepToolMessages()
 		return s, nil
 
@@ -349,12 +359,27 @@ func Apply(prev RunState, env events.Envelope) (RunState, error) {
 			cs.Status = CallPendingIntent
 			cs.NextAttempt = cs.Attempt + 1
 			cs.Retryable = false
-			if s.Status == StatusNeedsAttention {
+			if s.Status == StatusNeedsAttention && !s.hasInDoubtOrUnfinished() {
 				s.Status = StatusRunning
 			}
 		default:
 			return prev, fmt.Errorf("unknown resolve decision %q", p.Decision)
 		}
+		return s, nil
+
+	case events.RunNeedsAttention:
+		p, err := events.DecodePayload[events.RunNeedsAttentionPayload](env)
+		if err != nil {
+			return prev, err
+		}
+		for _, id := range p.CallIDs {
+			cs, ok := s.Calls[id]
+			if !ok {
+				return prev, fmt.Errorf("unknown tool call %q", id)
+			}
+			cs.Status = CallInDoubt
+		}
+		s.Status = StatusNeedsAttention
 		return s, nil
 
 	case events.ForkPoint:
@@ -579,6 +604,12 @@ func Decide(s RunState) Action {
 				needIntent = append(needIntent, planned)
 			case CallIntended:
 				needExec = append(needExec, planned)
+			case CallFinished:
+				// Auto-retry retryable errors ONLY for Pure and Idempotent.
+				// Reconcilable must Reconcile first; AtMostOnce goes to needs_attention.
+				if cs.Retryable && (cs.EffectClass == events.EffectPure || cs.EffectClass == events.EffectIdempotent) {
+					needIntent = append(needIntent, planned)
+				}
 			}
 		}
 		sort.Slice(needIntent, func(i, j int) bool { return needIntent[i].Position < needIntent[j].Position })
@@ -589,6 +620,8 @@ func Decide(s RunState) Action {
 		if len(needExec) > 0 {
 			return Action{Kind: ActionExecuteTools, ToolCalls: needExec}
 		}
+		// Pending step calls are still unresolved (e.g. awaiting Reconcile or operator review).
+		return Action{Kind: ActionWait}
 	}
 
 	if s.LastLLMError != nil && !s.LastLLMError.Retryable {

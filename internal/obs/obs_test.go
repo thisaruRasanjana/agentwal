@@ -29,12 +29,13 @@ func TestBuildAndFormatTimelineAllEventTypes(t *testing.T) {
 		mk(6, 5*time.Second, events.ToolCallIntended, events.ToolCallIntendedPayload{Calls: []events.ToolCallIntent{{CallID: "s1-c0", ToolName: "calc", EffectClass: events.EffectPure, Attempt: 1}}}),
 		mk(7, 5250*time.Millisecond, events.ToolCallFinished, events.ToolCallFinishedPayload{CallID: "s1-c0", Attempt: 1, Status: events.ToolStatusOK, DurationMS: 250}),
 		mk(8, 6*time.Second, events.ToolCallResolved, events.ToolCallResolvedPayload{CallID: "s1-c0", Decision: events.ResolveSucceeded, ResultText: "ok"}),
-		mk(9, 7*time.Second, events.ForkPoint, events.ForkPointPayload{ParentRunID: "p1", ForkSeq: 8, OverrideConfig: events.AgentConfig{Model: "m2"}, OverrideConfigHash: "h2"}),
-		mk(10, 8*time.Second, events.BudgetExceeded, events.BudgetExceededPayload{Kind: "max_steps", Limit: 10, Actual: 10}),
-		mk(11, 9*time.Second, events.DeadlineExceeded, events.DeadlineExceededPayload{DeadlineMS: 30000}),
-		mk(12, 10*time.Second, events.RunCompleted, events.RunCompletedPayload{FinalText: "all done"}),
-		mk(13, 11*time.Second, events.RunFailed, events.RunFailedPayload{Reason: "boom"}),
-		mk(14, 12*time.Second, events.RunCancelled, events.RunCancelledPayload{Reason: "user"}),
+		mk(9, 6500*time.Millisecond, events.RunNeedsAttention, events.RunNeedsAttentionPayload{CallIDs: []string{"s1-c0"}, Reason: "unknown outcome"}),
+		mk(10, 7*time.Second, events.ForkPoint, events.ForkPointPayload{ParentRunID: "p1", ForkSeq: 9, OverrideConfig: events.AgentConfig{Model: "m2"}, OverrideConfigHash: "h2"}),
+		mk(11, 8*time.Second, events.BudgetExceeded, events.BudgetExceededPayload{Kind: "max_steps", Limit: 10, Actual: 10}),
+		mk(12, 9*time.Second, events.DeadlineExceeded, events.DeadlineExceededPayload{DeadlineMS: 30000}),
+		mk(13, 10*time.Second, events.RunCompleted, events.RunCompletedPayload{FinalText: "all done"}),
+		mk(14, 11*time.Second, events.RunFailed, events.RunFailedPayload{Reason: "boom"}),
+		mk(15, 12*time.Second, events.RunCancelled, events.RunCancelledPayload{Reason: "user"}),
 	}
 
 	if len(envs) != len(events.CurrentSchemaVersions) {
@@ -54,7 +55,7 @@ func TestBuildAndFormatTimelineAllEventTypes(t *testing.T) {
 	}
 
 	text := FormatTimeline(entries)
-	for _, wantSub := range []string{"run_started", "llm_responded", "llm_failed", "tool_call_intended", "tool_call_finished", "tool_call_resolved", "fork_point", "budget_exceeded", "deadline_exceeded", "run_completed"} {
+	for _, wantSub := range []string{"run_started", "llm_responded", "llm_failed", "tool_call_intended", "tool_call_finished", "tool_call_resolved", "run_needs_attention", "fork_point", "budget_exceeded", "deadline_exceeded", "run_completed"} {
 		if !strings.Contains(text, wantSub) {
 			t.Fatalf("formatted timeline missing %q:\n%s", wantSub, text)
 		}

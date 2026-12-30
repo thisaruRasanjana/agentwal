@@ -391,3 +391,165 @@ func TestApplyRejectsNewerSchemaVersionAndTerminalEvents(t *testing.T) {
 		}
 	}
 }
+
+func TestRunNeedsAttentionStaysUntilAllInDoubtResolved(t *testing.T) {
+	base, err := Fold([]events.Envelope{
+		mustEnv(t, 1, events.RunStarted, events.RunStartedPayload{Task: "two risky calls"}),
+		mustEnv(t, 2, events.LLMRequested, events.LLMRequestedPayload{Step: 1, RequestHash: "r1"}),
+		mustEnv(t, 3, events.LLMResponded, events.LLMRespondedPayload{
+			Step:       1,
+			StopReason: "tool_use",
+			ToolCalls: []events.RequestedToolCall{
+				{CallID: "s1-c0", Position: 0, ToolName: "a"},
+				{CallID: "s1-c1", Position: 1, ToolName: "b"},
+			},
+		}),
+		mustEnv(t, 4, events.ToolCallIntended, events.ToolCallIntendedPayload{
+			Calls: []events.ToolCallIntent{
+				{CallID: "s1-c0", Step: 1, Position: 0, ToolName: "a", EffectClass: events.EffectAtMostOnce, IdempotencyKey: "k0", Attempt: 1},
+				{CallID: "s1-c1", Step: 1, Position: 1, ToolName: "b", EffectClass: events.EffectAtMostOnce, IdempotencyKey: "k1", Attempt: 1},
+			},
+		}),
+		mustEnv(t, 5, events.RunNeedsAttention, events.RunNeedsAttentionPayload{
+			CallIDs: []string{"s1-c0", "s1-c1"},
+			Reason:  "unknown outcome",
+		}),
+	})
+	if err != nil {
+		t.Fatalf("fold base: %v", err)
+	}
+	if base.Status != StatusNeedsAttention {
+		t.Fatalf("status = %q, want needs_attention", base.Status)
+	}
+	if base.Calls["s1-c0"].Status != CallInDoubt || base.Calls["s1-c1"].Status != CallInDoubt {
+		t.Fatalf("expected both calls in_doubt, got c0=%q c1=%q", base.Calls["s1-c0"].Status, base.Calls["s1-c1"].Status)
+	}
+
+	// Resolving only c0 (including with retry!) must STAY in needs_attention while c1 is in doubt.
+	for _, resPay := range []events.ToolCallResolvedPayload{
+		{CallID: "s1-c0", Decision: events.ResolveSucceeded, ResultText: "ok"},
+		{CallID: "s1-c0", Decision: events.ResolveFailed, ErrorMessage: "nope"},
+		{CallID: "s1-c0", Decision: events.ResolveRetry, Note: "retry c0"},
+	} {
+		afterOne, err := Apply(base, mustEnv(t, 6, events.ToolCallResolved, resPay))
+		if err != nil {
+			t.Fatalf("resolve %s: %v", resPay.Decision, err)
+		}
+		if afterOne.Status != StatusNeedsAttention {
+			t.Fatalf("after resolving only c0 with %s: status = %q, want needs_attention", resPay.Decision, afterOne.Status)
+		}
+		if Decide(afterOne).Kind != ActionWait {
+			t.Fatalf("after resolving only c0 with %s: decide = %v, want ActionWait", resPay.Decision, Decide(afterOne).Kind)
+		}
+	}
+
+	// Resolving both leaves no call in doubt and returns to Running.
+	s1, err := Apply(base, mustEnv(t, 6, events.ToolCallResolved, events.ToolCallResolvedPayload{
+		CallID: "s1-c0", Decision: events.ResolveRetry, Note: "retry c0",
+	}))
+	if err != nil {
+		t.Fatalf("resolve c0 retry: %v", err)
+	}
+	s2, err := Apply(s1, mustEnv(t, 7, events.ToolCallResolved, events.ToolCallResolvedPayload{
+		CallID: "s1-c1", Decision: events.ResolveSucceeded, ResultText: "ok c1",
+	}))
+	if err != nil {
+		t.Fatalf("resolve c1 succeeded: %v", err)
+	}
+	if s2.Status != StatusRunning {
+		t.Fatalf("after resolving both: status = %q, want running", s2.Status)
+	}
+}
+
+func TestNeedsAttentionLeavesWhenLastInDoubtReconciledOrReIntended(t *testing.T) {
+	base, err := Fold([]events.Envelope{
+		mustEnv(t, 1, events.RunStarted, events.RunStartedPayload{Task: "reconcile me"}),
+		mustEnv(t, 2, events.LLMRequested, events.LLMRequestedPayload{Step: 1, RequestHash: "r1"}),
+		mustEnv(t, 3, events.LLMResponded, events.LLMRespondedPayload{
+			Step:       1,
+			StopReason: "tool_use",
+			ToolCalls:  []events.RequestedToolCall{{CallID: "s1-c0", Position: 0, ToolName: "rec"}},
+		}),
+		mustEnv(t, 4, events.ToolCallIntended, events.ToolCallIntendedPayload{
+			Calls: []events.ToolCallIntent{{CallID: "s1-c0", Step: 1, Position: 0, ToolName: "rec", EffectClass: events.EffectReconcilable, IdempotencyKey: "k0", Attempt: 1}},
+		}),
+		mustEnv(t, 5, events.RunNeedsAttention, events.RunNeedsAttentionPayload{
+			CallIDs: []string{"s1-c0"},
+			Reason:  "reconcile failed",
+		}),
+	})
+	if err != nil {
+		t.Fatalf("fold base: %v", err)
+	}
+
+	// Case 1: found via Reconcile -> ToolCallFinished(reconciled=true) leaves needs_attention.
+	reconciled, err := Apply(base, mustEnv(t, 6, events.ToolCallFinished, events.ToolCallFinishedPayload{
+		CallID: "s1-c0", Attempt: 1, Status: events.ToolStatusOK, Reconciled: true,
+	}))
+	if err != nil {
+		t.Fatalf("apply reconciled finished: %v", err)
+	}
+	if reconciled.Status != StatusRunning {
+		t.Fatalf("after reconciling last in-doubt call: status = %q, want running", reconciled.Status)
+	}
+	if Decide(reconciled).Kind != ActionCallLLM {
+		t.Fatalf("decide after reconcile = %v, want ActionCallLLM", Decide(reconciled).Kind)
+	}
+
+	// Case 2: not found via Reconcile -> single-call ToolCallIntended leaves needs_attention.
+	reIntended, err := Apply(base, mustEnv(t, 6, events.ToolCallIntended, events.ToolCallIntendedPayload{
+		Calls: []events.ToolCallIntent{{CallID: "s1-c0", Step: 1, Position: 0, ToolName: "rec", EffectClass: events.EffectReconcilable, IdempotencyKey: "k0", Attempt: 1}},
+	}))
+	if err != nil {
+		t.Fatalf("apply re-intended: %v", err)
+	}
+	if reIntended.Status != StatusRunning {
+		t.Fatalf("after re-intending last in-doubt call: status = %q, want running", reIntended.Status)
+	}
+	if Decide(reIntended).Kind != ActionExecuteTools {
+		t.Fatalf("decide after re-intent = %v, want ActionExecuteTools", Decide(reIntended).Kind)
+	}
+}
+
+func TestDecideAutoRetriesOnlyPureAndIdempotent(t *testing.T) {
+	for _, tc := range []struct {
+		effect    events.EffectClass
+		wantKind  ActionKind
+		wantRetry bool
+	}{
+		{events.EffectPure, ActionRunTools, true},
+		{events.EffectIdempotent, ActionRunTools, true},
+		{events.EffectReconcilable, ActionWait, false},
+		{events.EffectAtMostOnce, ActionWait, false},
+	} {
+		t.Run(string(tc.effect), func(t *testing.T) {
+			s, err := Fold([]events.Envelope{
+				mustEnv(t, 1, events.RunStarted, events.RunStartedPayload{Task: "t"}),
+				mustEnv(t, 2, events.LLMRequested, events.LLMRequestedPayload{Step: 1, RequestHash: "r1"}),
+				mustEnv(t, 3, events.LLMResponded, events.LLMRespondedPayload{
+					Step:       1,
+					StopReason: "tool_use",
+					ToolCalls:  []events.RequestedToolCall{{CallID: "s1-c0", Position: 0, ToolName: "op"}},
+				}),
+				mustEnv(t, 4, events.ToolCallIntended, events.ToolCallIntendedPayload{
+					Calls: []events.ToolCallIntent{{CallID: "s1-c0", Step: 1, Position: 0, ToolName: "op", EffectClass: tc.effect, IdempotencyKey: "stable", Attempt: 1}},
+				}),
+				mustEnv(t, 5, events.ToolCallFinished, events.ToolCallFinishedPayload{
+					CallID: "s1-c0", Attempt: 1, Status: events.ToolStatusError, Retryable: true,
+				}),
+			})
+			if err != nil {
+				t.Fatalf("fold: %v", err)
+			}
+			act := Decide(s)
+			if act.Kind != tc.wantKind {
+				t.Fatalf("%s: decide = %v, want %v", tc.effect, act.Kind, tc.wantKind)
+			}
+			if tc.wantRetry {
+				if len(act.ToolCalls) != 1 || act.ToolCalls[0].Attempt != 2 || act.ToolCalls[0].IdempotencyKey != "stable" {
+					t.Fatalf("%s: unexpected retry action: %+v", tc.effect, act.ToolCalls)
+				}
+			}
+		})
+	}
+}

@@ -61,6 +61,7 @@ func TestEncodeDecodeRoundTripAllEventTypes(t *testing.T) {
 		},
 		{ToolCallFinished, ToolCallFinishedPayload{CallID: "s1-c0", Attempt: 1, Status: ToolStatusOK, Retryable: false, Reconciled: false, ResultRef: InlineRef(`"2"`), DurationMS: 5}},
 		{ToolCallResolved, ToolCallResolvedPayload{CallID: "s1-c0", Decision: ResolveSucceeded, ResultText: "verified manually"}},
+		{RunNeedsAttention, RunNeedsAttentionPayload{CallIDs: []string{"s1-c0"}, Reason: "at_most_once call in doubt"}},
 		{ForkPoint, ForkPointPayload{ParentRunID: "parent-1", ForkSeq: 5, OverrideConfig: AgentConfig{Model: "claude-2"}, OverrideConfigHash: "cfg-hash-2"}},
 		{BudgetExceeded, BudgetExceededPayload{Kind: "max_steps", Limit: 10, Actual: 10}},
 		{DeadlineExceeded, DeadlineExceededPayload{DeadlineMS: 60000}},

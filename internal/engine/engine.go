@@ -20,33 +20,39 @@ import (
 	"github.com/thisaruRasanjana/agentwal/internal/tools"
 )
 
-const defaultBlobThreshold = 4096 // ~4 KiB per docs/ARCHITECTURE.md section 4
+const (
+	defaultBlobThreshold = 4096 // ~4 KiB per docs/ARCHITECTURE.md section 4
+	defaultMaxAttempts   = 3
+)
 
 // ErrRunExists is returned by Run when the target run directory already exists.
 var ErrRunExists = errors.New("engine: run already exists")
 
-type errInDoubtTimeout struct {
-	callID string
+type errNeedsAttention struct {
+	callIDs []string
+	reason  string
 }
 
-func (e *errInDoubtTimeout) Error() string {
-	return fmt.Sprintf("engine: tool call %s timed out with unknown outcome", e.callID)
+func (e *errNeedsAttention) Error() string {
+	return fmt.Sprintf("engine: needs attention on %v: %s", e.callIDs, e.reason)
 }
 
 // Config configures a run executed by the engine.
 type Config struct {
-	DataDir         string
-	RunID           string
-	Task            string
-	Agent           events.AgentConfig
-	Limits          events.Limits
-	SessionDeadline time.Duration
-	SyncMode        eventlog.SyncMode
-	SegmentBytes    int64
-	BlobThreshold   int
-	Provider        llm.Provider
-	Tools           *tools.Registry
-	Clock           func() time.Time
+	DataDir              string
+	RunID                string
+	Task                 string
+	Agent                events.AgentConfig
+	Limits               events.Limits
+	SessionDeadline      time.Duration
+	SyncMode             eventlog.SyncMode
+	SegmentBytes         int64
+	BlobThreshold        int
+	MaxReconcileAttempts int
+	Sleep                func(ctx context.Context, d time.Duration) error
+	Provider             llm.Provider
+	Tools                *tools.Registry
+	Clock                func() time.Time
 }
 
 // RunResult summarizes the outcome of Run or Resume.
@@ -187,22 +193,26 @@ type runner struct {
 	seq           uint64
 }
 
+func (r *runner) foldFromWAL() (state.RunState, error) {
+	recs, err := r.wal.Read(1)
+	if err != nil {
+		return state.RunState{}, err
+	}
+	envs := make([]events.Envelope, 0, len(recs))
+	for _, rec := range recs {
+		env, err := events.Decode(rec.Payload)
+		if err != nil {
+			return state.RunState{}, fmt.Errorf("engine: decode seq %d: %w", rec.Seq, err)
+		}
+		envs = append(envs, env)
+	}
+	return state.Fold(envs)
+}
+
 func (r *runner) loop(ctx context.Context) (RunResult, error) {
 	var finalText string
 	for {
-		recs, err := r.wal.Read(1)
-		if err != nil {
-			return RunResult{}, err
-		}
-		envs := make([]events.Envelope, 0, len(recs))
-		for _, rec := range recs {
-			env, err := events.Decode(rec.Payload)
-			if err != nil {
-				return RunResult{}, fmt.Errorf("engine: decode seq %d: %w", rec.Seq, err)
-			}
-			envs = append(envs, env)
-		}
-		st, err := state.Fold(envs)
+		st, err := r.foldFromWAL()
 		if err != nil {
 			return RunResult{}, err
 		}
@@ -211,7 +221,12 @@ func (r *runner) loop(ctx context.Context) (RunResult, error) {
 		act := state.Decide(st)
 		switch act.Kind {
 		case state.ActionWait:
-			return RunResult{RunID: r.runID, State: st, FinalText: finalText}, nil
+			return RunResult{
+				RunID:        r.runID,
+				State:        st,
+				FinalText:    finalText,
+				InDoubtCalls: sortedInDoubtIDs(st),
+			}, nil
 
 		case state.ActionCallLLM:
 			if err := r.doCallLLM(ctx, st); err != nil {
@@ -225,13 +240,22 @@ func (r *runner) loop(ctx context.Context) (RunResult, error) {
 
 		case state.ActionExecuteTools:
 			if err := r.doExecuteTools(ctx, st.Config.Tools, act.ToolCalls); err != nil {
-				var toErr *errInDoubtTimeout
-				if errors.As(err, &toErr) {
-					ids := []string{toErr.callID}
+				var naErr *errNeedsAttention
+				if errors.As(err, &naErr) {
+					if aerr := r.appendEvent(events.RunNeedsAttention, events.RunNeedsAttentionPayload{
+						CallIDs: naErr.callIDs,
+						Reason:  naErr.reason,
+					}, true); aerr != nil {
+						return RunResult{}, aerr
+					}
+					updated, ferr := r.foldFromWAL()
+					if ferr != nil {
+						return RunResult{}, ferr
+					}
 					return RunResult{
 						RunID:        r.runID,
-						State:        state.MarkInDoubt(st, ids),
-						InDoubtCalls: ids,
+						State:        updated,
+						InDoubtCalls: naErr.callIDs,
 					}, nil
 				}
 				return RunResult{}, err
@@ -462,6 +486,8 @@ func (r *runner) doExecuteTools(ctx context.Context, allowedTools []string, plan
 
 		var res tools.Result
 		var toolTimedOut bool
+		var maxAtt = defaultMaxAttempts
+		var eff = effectiveEffectClass(p.EffectClass, r.cfg.Tools.EffectClass(p.ToolName))
 		start := r.clock()
 		if !isToolAllowed(allowedTools, p.ToolName) {
 			b, _ := json.Marshal(map[string]string{"error": fmt.Sprintf("tool %q is not allowed by run config", p.ToolName)})
@@ -470,6 +496,9 @@ func (r *runner) doExecuteTools(ctx context.Context, allowedTools []string, plan
 			b, _ := json.Marshal(map[string]string{"error": fmt.Sprintf("unknown tool %q", p.ToolName)})
 			res = tools.Result{Content: b, IsError: true}
 		} else {
+			if ma := tool.Spec().MaxAttempts; ma > 0 {
+				maxAtt = ma
+			}
 			tCtx := ctx
 			var cancel context.CancelFunc
 			if timeout := tool.Spec().Timeout; timeout > 0 {
@@ -501,12 +530,11 @@ func (r *runner) doExecuteTools(ctx context.Context, allowedTools []string, plan
 						DeadlineMS: r.cfg.SessionDeadline.Milliseconds(),
 					}, true)
 				}
-				if toolTimedOut {
-					recorded := events.NormalizeEffectClass(p.EffectClass)
-					live := r.cfg.Tools.EffectClass(p.ToolName)
-					if !isSafeAutoRetry(recorded) || !isSafeAutoRetry(live) {
-						// Unknown outcome: leave ToolCallIntended pending and stop for attention.
-						return &errInDoubtTimeout{callID: p.CallID}
+				if toolTimedOut && !isSafeAutoRetry(eff) {
+					// Unknown outcome: leave ToolCallIntended pending and persist needs_attention.
+					return &errNeedsAttention{
+						callIDs: []string{p.CallID},
+						reason:  fmt.Sprintf("tool %s timed out with unknown outcome", p.ToolName),
 					}
 				}
 			}
@@ -518,6 +546,75 @@ func (r *runner) doExecuteTools(ctx context.Context, allowedTools []string, plan
 			}
 		}
 		durMS := r.clock().Sub(start).Milliseconds()
+
+		// Retryable error policy:
+		//   - Pure / Idempotent: record Retryable=true if attempts remain (state.Decide retries).
+		//   - Reconcilable: ALWAYS Reconcile first — including on the final attempt.
+		//   - AtMostOnce / unknown: NEVER auto-retry; persist needs_attention.
+		retryable := res.IsError && res.Retryable && p.Attempt < maxAtt
+		if res.IsError && res.Retryable && !isSafeAutoRetry(eff) && eff != events.EffectReconcilable {
+			return &errNeedsAttention{
+				callIDs: []string{p.CallID},
+				reason:  fmt.Sprintf("retryable error on %s tool %s requires operator review", eff, p.ToolName),
+			}
+		}
+
+		// Final attempt of a Reconcilable tool returning a retryable error:
+		// Reconcile BEFORE writing a terminal ToolCallFinished so a committed
+		// effect is recorded as reconciled and a failed Reconcile stays in doubt.
+		if res.IsError && res.Retryable && eff == events.EffectReconcilable && p.Attempt >= maxAtt {
+			cs := &state.CallState{
+				CallID:         p.CallID,
+				ProviderCallID: p.ProviderCallID,
+				Step:           p.Step,
+				Position:       p.Position,
+				ToolName:       p.ToolName,
+				ArgsRef:        p.ArgsRef,
+				EffectClass:    eff,
+				IdempotencyKey: p.IdempotencyKey,
+				Attempt:        p.Attempt,
+			}
+			recRes, found, rerr := r.reconcileCall(ctx, cs)
+			if rerr != nil {
+				if r.parentCtx != nil && r.parentCtx.Err() != nil {
+					return r.parentCtx.Err()
+				}
+				return &errNeedsAttention{
+					callIDs: []string{p.CallID},
+					reason:  fmt.Sprintf("reconcile failed for %s: %v", p.ToolName, rerr),
+				}
+			}
+			if found {
+				rc := recRes.Content
+				if len(rc) == 0 {
+					rc = json.RawMessage(`null`)
+				}
+				rcRef, err := r.storeRef(rc)
+				if err != nil {
+					return err
+				}
+				stStr := events.ToolStatusOK
+				if recRes.IsError {
+					stStr = events.ToolStatusError
+				}
+				if err := r.appendEvent(events.ToolCallFinished, events.ToolCallFinishedPayload{
+					CallID:     p.CallID,
+					Attempt:    p.Attempt,
+					Status:     stStr,
+					Retryable:  false,
+					Reconciled: true,
+					ResultRef:  rcRef,
+					DurationMS: 0,
+				}, true); err != nil {
+					return err
+				}
+				if r.parentCtx != nil && r.parentCtx.Err() != nil {
+					return r.parentCtx.Err()
+				}
+				continue
+			}
+			// Not found: fall through and record the terminal error (retryable=false).
+		}
 
 		content := res.Content
 		if len(content) == 0 {
@@ -536,7 +633,7 @@ func (r *runner) doExecuteTools(ctx context.Context, allowedTools []string, plan
 			CallID:     p.CallID,
 			Attempt:    p.Attempt,
 			Status:     status,
-			Retryable:  res.Retryable,
+			Retryable:  retryable,
 			ResultRef:  resRef,
 			DurationMS: durMS,
 		}, true); err != nil {
@@ -544,6 +641,60 @@ func (r *runner) doExecuteTools(ctx context.Context, allowedTools []string, plan
 		}
 		if r.parentCtx != nil && r.parentCtx.Err() != nil {
 			return r.parentCtx.Err()
+		}
+
+		// Reconcilable retryable error: Reconcile first before attempting a retry.
+		if retryable && eff == events.EffectReconcilable {
+			cs := &state.CallState{
+				CallID:         p.CallID,
+				ProviderCallID: p.ProviderCallID,
+				Step:           p.Step,
+				Position:       p.Position,
+				ToolName:       p.ToolName,
+				ArgsRef:        p.ArgsRef,
+				EffectClass:    eff,
+				IdempotencyKey: p.IdempotencyKey,
+				Attempt:        p.Attempt,
+			}
+			recRes, found, rerr := r.reconcileCall(ctx, cs)
+			if rerr != nil {
+				if r.parentCtx != nil && r.parentCtx.Err() != nil {
+					return r.parentCtx.Err()
+				}
+				return &errNeedsAttention{
+					callIDs: []string{p.CallID},
+					reason:  fmt.Sprintf("reconcile failed for %s: %v", p.ToolName, rerr),
+				}
+			}
+			if found {
+				rc := recRes.Content
+				if len(rc) == 0 {
+					rc = json.RawMessage(`null`)
+				}
+				rcRef, err := r.storeRef(rc)
+				if err != nil {
+					return err
+				}
+				stStr := events.ToolStatusOK
+				if recRes.IsError {
+					stStr = events.ToolStatusError
+				}
+				if err := r.appendEvent(events.ToolCallFinished, events.ToolCallFinishedPayload{
+					CallID:     p.CallID,
+					Attempt:    p.Attempt,
+					Status:     stStr,
+					Retryable:  false,
+					Reconciled: true,
+					ResultRef:  rcRef,
+					DurationMS: 0,
+				}, true); err != nil {
+					return err
+				}
+			} else {
+				if err := r.appendSingleIntent(cs, p.Attempt+1); err != nil {
+					return err
+				}
+			}
 		}
 	}
 	return nil

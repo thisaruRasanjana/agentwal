@@ -8,6 +8,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"time"
 
 	"github.com/thisaruRasanjana/agentwal/internal/blobstore"
@@ -19,6 +21,17 @@ import (
 )
 
 const defaultBlobThreshold = 4096 // ~4 KiB per docs/ARCHITECTURE.md section 4
+
+// ErrRunExists is returned by Run when the target run directory already exists.
+var ErrRunExists = errors.New("engine: run already exists")
+
+type errInDoubtTimeout struct {
+	callID string
+}
+
+func (e *errInDoubtTimeout) Error() string {
+	return fmt.Sprintf("engine: tool call %s timed out with unknown outcome", e.callID)
+}
 
 // Config configures a run executed by the engine.
 type Config struct {
@@ -36,11 +49,12 @@ type Config struct {
 	Clock           func() time.Time
 }
 
-// RunResult summarizes the outcome of Run.
+// RunResult summarizes the outcome of Run or Resume.
 type RunResult struct {
-	RunID     string
-	State     state.RunState
-	FinalText string
+	RunID        string
+	State        state.RunState
+	FinalText    string
+	InDoubtCalls []string
 }
 
 // EngineCallID returns the deterministic engine-assigned call ID for step and position.
@@ -60,7 +74,7 @@ type storedAssistantPayload struct {
 
 // Run creates a new run directory, writes meta.json atomically, appends RunStarted,
 // and executes the Fold -> Decide -> Effect loop until a terminal or paused state.
-func Run(ctx context.Context, cfg Config) (RunResult, error) {
+func Run(ctx context.Context, cfg Config) (res RunResult, err error) {
 	if cfg.Provider == nil {
 		return RunResult{}, errors.New("engine: nil provider")
 	}
@@ -90,6 +104,27 @@ func Run(ctx context.Context, cfg Config) (RunResult, error) {
 	}
 
 	rDir := runDir(cfg.DataDir, runID)
+	// Atomically claim the run directory before touching LOCK, meta.json, or WAL.
+	if err := os.MkdirAll(filepath.Dir(rDir), 0o755); err != nil {
+		return RunResult{}, err
+	}
+	if err := os.Mkdir(rDir, 0o755); err != nil {
+		if errors.Is(err, os.ErrExist) {
+			return RunResult{}, fmt.Errorf("%w: %s", ErrRunExists, runID)
+		}
+		return RunResult{}, err
+	}
+
+	lk, err := acquireRunLock(rDir)
+	if err != nil {
+		return RunResult{}, err
+	}
+	defer func() {
+		if relErr := lk.Release(); relErr != nil && err == nil {
+			err = relErr
+		}
+	}()
+
 	bs, err := blobstore.Open(blobsDir(cfg.DataDir))
 	if err != nil {
 		return RunResult{}, err
@@ -119,6 +154,7 @@ func Run(ctx context.Context, cfg Config) (RunResult, error) {
 		bs:            bs,
 		blobThreshold: cfg.BlobThreshold,
 		clock:         clock,
+		parentCtx:     ctx,
 	}
 
 	if err := e.appendEvent(events.RunStarted, events.RunStartedPayload{
@@ -147,6 +183,7 @@ type runner struct {
 	bs            *blobstore.Store
 	blobThreshold int
 	clock         func() time.Time
+	parentCtx     context.Context
 	seq           uint64
 }
 
@@ -187,7 +224,16 @@ func (r *runner) loop(ctx context.Context) (RunResult, error) {
 			}
 
 		case state.ActionExecuteTools:
-			if err := r.doExecuteTools(ctx, act.ToolCalls); err != nil {
+			if err := r.doExecuteTools(ctx, st.Config.Tools, act.ToolCalls); err != nil {
+				var toErr *errInDoubtTimeout
+				if errors.As(err, &toErr) {
+					ids := []string{toErr.callID}
+					return RunResult{
+						RunID:        r.runID,
+						State:        state.MarkInDoubt(st, ids),
+						InDoubtCalls: ids,
+					}, nil
+				}
 				return RunResult{}, err
 			}
 
@@ -253,12 +299,23 @@ func (r *runner) doCallLLM(ctx context.Context, st state.RunState) error {
 		return err
 	}
 
-	if err := r.appendEvent(events.LLMRequested, events.LLMRequestedPayload{
-		Step:        step,
-		RequestHash: reqHash,
-		RequestRef:  reqRef,
-	}, true); err != nil {
-		return err
+	if st.PendingLLM != nil {
+		if reqHash != st.PendingLLM.RequestHash {
+			return fmt.Errorf("%w: step %d: recomputed %s != logged %s",
+				ErrNondeterminism, step, reqHash, st.PendingLLM.RequestHash)
+		}
+	} else {
+		if err := r.appendEvent(events.LLMRequested, events.LLMRequestedPayload{
+			Step:        step,
+			RequestHash: reqHash,
+			RequestRef:  reqRef,
+		}, true); err != nil {
+			return err
+		}
+	}
+
+	if r.parentCtx != nil && r.parentCtx.Err() != nil {
+		return r.parentCtx.Err()
 	}
 
 	start := r.clock()
@@ -266,6 +323,10 @@ func (r *runner) doCallLLM(ctx context.Context, st state.RunState) error {
 	elapsed := r.clock().Sub(start).Milliseconds()
 
 	if err != nil {
+		if r.parentCtx != nil && r.parentCtx.Err() != nil {
+			// Leave LLMRequested pending so Resume can handle it cleanly.
+			return r.parentCtx.Err()
+		}
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
 			return r.appendEvent(events.DeadlineExceeded, events.DeadlineExceededPayload{
 				DeadlineMS: r.cfg.SessionDeadline.Milliseconds(),
@@ -374,8 +435,20 @@ func (r *runner) doWriteIntents(planned []state.PlannedToolCall) error {
 	return r.appendEvent(events.ToolCallIntended, events.ToolCallIntendedPayload{Calls: intents}, true)
 }
 
-func (r *runner) doExecuteTools(ctx context.Context, planned []state.PlannedToolCall) error {
+func isToolAllowed(allowed []string, name string) bool {
+	for _, a := range allowed {
+		if a == name {
+			return true
+		}
+	}
+	return false
+}
+
+func (r *runner) doExecuteTools(ctx context.Context, allowedTools []string, planned []state.PlannedToolCall) error {
 	for _, p := range planned {
+		if r.parentCtx != nil && r.parentCtx.Err() != nil {
+			return r.parentCtx.Err()
+		}
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
 			return r.appendEvent(events.DeadlineExceeded, events.DeadlineExceededPayload{
 				DeadlineMS: r.cfg.SessionDeadline.Milliseconds(),
@@ -387,10 +460,13 @@ func (r *runner) doExecuteTools(ctx context.Context, planned []state.PlannedTool
 			return err
 		}
 
-		tool, ok := r.cfg.Tools.Get(p.ToolName)
 		var res tools.Result
+		var toolTimedOut bool
 		start := r.clock()
-		if !ok {
+		if !isToolAllowed(allowedTools, p.ToolName) {
+			b, _ := json.Marshal(map[string]string{"error": fmt.Sprintf("tool %q is not allowed by run config", p.ToolName)})
+			res = tools.Result{Content: b, IsError: true}
+		} else if tool, ok := r.cfg.Tools.Get(p.ToolName); !ok {
 			b, _ := json.Marshal(map[string]string{"error": fmt.Sprintf("unknown tool %q", p.ToolName)})
 			res = tools.Result{Content: b, IsError: true}
 		} else {
@@ -407,15 +483,34 @@ func (r *runner) doExecuteTools(ctx context.Context, planned []state.PlannedTool
 				IdempotencyKey: p.IdempotencyKey,
 				Attempt:        p.Attempt,
 			})
+			toolTimedOut = cancel != nil && errors.Is(tCtx.Err(), context.DeadlineExceeded)
 			if cancel != nil {
 				cancel()
 			}
-			if execErr != nil {
+			// Never record a cancelled/expired parent context as a tool failure.
+			// However, if the tool already succeeded before returning, persist
+			// the result first so we never re-run a committed effect, then
+			// return the context error.
+			succeeded := execErr == nil && !execRes.IsError
+			if !succeeded {
+				if r.parentCtx != nil && r.parentCtx.Err() != nil {
+					return r.parentCtx.Err()
+				}
 				if errors.Is(ctx.Err(), context.DeadlineExceeded) {
 					return r.appendEvent(events.DeadlineExceeded, events.DeadlineExceededPayload{
 						DeadlineMS: r.cfg.SessionDeadline.Milliseconds(),
 					}, true)
 				}
+				if toolTimedOut {
+					recorded := events.NormalizeEffectClass(p.EffectClass)
+					live := r.cfg.Tools.EffectClass(p.ToolName)
+					if !isSafeAutoRetry(recorded) || !isSafeAutoRetry(live) {
+						// Unknown outcome: leave ToolCallIntended pending and stop for attention.
+						return &errInDoubtTimeout{callID: p.CallID}
+					}
+				}
+			}
+			if execErr != nil {
 				b, _ := json.Marshal(map[string]string{"error": execErr.Error()})
 				res = tools.Result{Content: b, IsError: true}
 			} else {
@@ -447,6 +542,9 @@ func (r *runner) doExecuteTools(ctx context.Context, planned []state.PlannedTool
 		}, true); err != nil {
 			return err
 		}
+		if r.parentCtx != nil && r.parentCtx.Err() != nil {
+			return r.parentCtx.Err()
+		}
 	}
 	return nil
 }
@@ -455,6 +553,9 @@ func (r *runner) buildLLMRequest(st state.RunState) (llm.Request, error) {
 	specs := r.cfg.Tools.Specs()
 	llmTools := make([]llm.ToolSpec, 0, len(specs))
 	for _, s := range specs {
+		if !isToolAllowed(st.Config.Tools, s.Name) {
+			continue
+		}
 		llmTools = append(llmTools, llm.ToolSpec{
 			Name:        s.Name,
 			Description: s.Description,

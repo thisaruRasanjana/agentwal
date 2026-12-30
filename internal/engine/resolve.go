@@ -3,11 +3,13 @@ package engine
 import (
 	"errors"
 	"fmt"
+	"os"
 	"sort"
 	"time"
 
 	"github.com/thisaruRasanjana/agentwal/internal/eventlog"
 	"github.com/thisaruRasanjana/agentwal/internal/events"
+	"github.com/thisaruRasanjana/agentwal/internal/failpoint"
 	"github.com/thisaruRasanjana/agentwal/internal/state"
 )
 
@@ -53,6 +55,9 @@ func Resolve(cfg ResolveConfig) (res RunResult, err error) {
 	}
 
 	rDir := runDir(cfg.DataDir, cfg.RunID)
+	if err := ensureRunDirExists(rDir); err != nil {
+		return RunResult{}, err
+	}
 	lk, err := acquireRunLock(rDir)
 	if err != nil {
 		return RunResult{}, err
@@ -62,6 +67,10 @@ func Resolve(cfg ResolveConfig) (res RunResult, err error) {
 			err = relErr
 		}
 	}()
+
+	if err := ensureRunStarted(rDir, cfg.RunID); err != nil {
+		return RunResult{}, err
+	}
 
 	wal, err := eventlog.Open(rDir, eventlog.Options{
 		RunID:        cfg.RunID,
@@ -116,6 +125,9 @@ func Resolve(cfg ResolveConfig) (res RunResult, err error) {
 	if err != nil {
 		return RunResult{}, err
 	}
+	failpoint.Hit("before_resolve_append")
+	failpoint.SetPendingEvent("resolve")
+	defer failpoint.SetPendingEvent("")
 	if _, err := wal.Append(raw); err != nil {
 		return RunResult{}, err
 	}
@@ -124,6 +136,7 @@ func Resolve(cfg ResolveConfig) (res RunResult, err error) {
 			return RunResult{}, err
 		}
 	}
+	failpoint.Hit("after_resolve_sync_before_return")
 
 	next, err := state.Apply(st, env)
 	if err != nil {
@@ -135,6 +148,41 @@ func Resolve(cfg ResolveConfig) (res RunResult, err error) {
 		State:        next,
 		InDoubtCalls: remaining,
 	}, nil
+}
+
+func ensureRunDirExists(dir string) error {
+	fi, err := os.Stat(dir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("%w: run directory does not exist", ErrNoRunStarted)
+		}
+		return err
+	}
+	if !fi.IsDir() {
+		return fmt.Errorf("%w: run path is not a directory", ErrNoRunStarted)
+	}
+	return nil
+}
+
+// ensureRunStarted performs a strictly read-only check before Resume or Resolve
+// opens the WAL, so empty logs or logs missing run_started are rejected without
+// creating, truncating, or appending anything.
+func ensureRunStarted(dir, runID string) error {
+	recs, err := eventlog.ReadAll(dir, eventlog.VerifyOptions{RunID: runID})
+	if err != nil && !errors.Is(err, eventlog.ErrTornTail) {
+		return err
+	}
+	if len(recs) == 0 {
+		return fmt.Errorf("%w: empty log", ErrNoRunStarted)
+	}
+	env, derr := events.Decode(recs[0].Payload)
+	if derr != nil {
+		return derr
+	}
+	if env.Type != events.RunStarted {
+		return fmt.Errorf("%w: first event is %q", ErrNoRunStarted, env.Type)
+	}
+	return nil
 }
 
 func sortedInDoubtIDs(st state.RunState) []string {

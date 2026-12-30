@@ -11,6 +11,7 @@ import (
 	"github.com/thisaruRasanjana/agentwal/internal/blobstore"
 	"github.com/thisaruRasanjana/agentwal/internal/eventlog"
 	"github.com/thisaruRasanjana/agentwal/internal/events"
+	"github.com/thisaruRasanjana/agentwal/internal/failpoint"
 	"github.com/thisaruRasanjana/agentwal/internal/llm"
 	"github.com/thisaruRasanjana/agentwal/internal/state"
 	"github.com/thisaruRasanjana/agentwal/internal/tools"
@@ -19,6 +20,10 @@ import (
 // ErrNondeterminism is returned on resume when the recomputed LLM request hash
 // does not match the hash recorded in the pending LLMRequested event.
 var ErrNondeterminism = errors.New("engine: nondeterministic request hash mismatch")
+
+// ErrNoRunStarted is returned by Resume and Resolve when a run directory is
+// missing, empty, or does not start with a run_started event.
+var ErrNoRunStarted = errors.New("engine: log has no run_started event")
 
 const defaultMaxReconcileAttempts = 3
 
@@ -67,6 +72,9 @@ func Resume(ctx context.Context, cfg ResumeConfig) (res RunResult, err error) {
 	}
 
 	rDir := runDir(cfg.DataDir, cfg.RunID)
+	if err := ensureRunDirExists(rDir); err != nil {
+		return RunResult{}, err
+	}
 	lk, err := acquireRunLock(rDir)
 	if err != nil {
 		return RunResult{}, err
@@ -76,6 +84,10 @@ func Resume(ctx context.Context, cfg ResumeConfig) (res RunResult, err error) {
 			err = relErr
 		}
 	}()
+
+	if err := ensureRunStarted(rDir, cfg.RunID); err != nil {
+		return RunResult{}, err
+	}
 
 	bs, err := blobstore.Open(blobsDir(cfg.DataDir))
 	if err != nil {
@@ -134,6 +146,7 @@ func Resume(ctx context.Context, cfg ResumeConfig) (res RunResult, err error) {
 	}, true); err != nil {
 		return RunResult{}, err
 	}
+	failpoint.Hit("after_run_resumed_before_recover")
 
 	sessCtx := ctx
 	var cancel context.CancelFunc
@@ -153,12 +166,14 @@ func Resume(ctx context.Context, cfg ResumeConfig) (res RunResult, err error) {
 		return RunResult{}, err
 	}
 	if len(stillInDoubt) > 0 {
+		failpoint.Hit("before_needs_attention_append")
 		if err := r.appendEvent(events.RunNeedsAttention, events.RunNeedsAttentionPayload{
 			CallIDs: stillInDoubt,
 			Reason:  "unresolved in-doubt tool call(s)",
 		}, true); err != nil {
 			return RunResult{}, err
 		}
+		failpoint.Hit("after_needs_attention_append_before_return")
 		updated, err := r.foldFromWAL()
 		if err != nil {
 			return RunResult{}, err
@@ -249,6 +264,7 @@ func (r *runner) recoverInDoubt(ctx context.Context, st state.RunState) ([]strin
 				if err != nil {
 					return nil, err
 				}
+				failpoint.Hit("after_reconcile_before_result_append")
 				status := events.ToolStatusOK
 				if res.IsError {
 					status = events.ToolStatusError

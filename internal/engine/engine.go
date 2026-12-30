@@ -15,6 +15,7 @@ import (
 	"github.com/thisaruRasanjana/agentwal/internal/blobstore"
 	"github.com/thisaruRasanjana/agentwal/internal/eventlog"
 	"github.com/thisaruRasanjana/agentwal/internal/events"
+	"github.com/thisaruRasanjana/agentwal/internal/failpoint"
 	"github.com/thisaruRasanjana/agentwal/internal/llm"
 	"github.com/thisaruRasanjana/agentwal/internal/state"
 	"github.com/thisaruRasanjana/agentwal/internal/tools"
@@ -386,6 +387,7 @@ func (r *runner) doCallLLM(ctx context.Context, st state.RunState) error {
 	if err != nil {
 		return err
 	}
+	failpoint.Hit("after_llm_response_before_append")
 	respRef, err := r.storeRef(respBody)
 	if err != nil {
 		return err
@@ -456,7 +458,12 @@ func (r *runner) doWriteIntents(planned []state.PlannedToolCall) error {
 		})
 	}
 	// Single atomic CRC-framed batch record, synced before any tool executes.
-	return r.appendEvent(events.ToolCallIntended, events.ToolCallIntendedPayload{Calls: intents}, true)
+	err := r.appendEvent(events.ToolCallIntended, events.ToolCallIntendedPayload{Calls: intents}, true)
+	if err != nil {
+		return err
+	}
+	failpoint.Hit("after_intent_sync")
+	return nil
 }
 
 func isToolAllowed(allowed []string, name string) bool {
@@ -546,6 +553,7 @@ func (r *runner) doExecuteTools(ctx context.Context, allowedTools []string, plan
 			}
 		}
 		durMS := r.clock().Sub(start).Milliseconds()
+		failpoint.Hit("after_tool_execute_before_result_append")
 
 		// Retryable error policy:
 		//   - Pure / Idempotent: record Retryable=true if attempts remain (state.Decide retries).
@@ -796,6 +804,15 @@ func (r *runner) appendEvent(typ events.Type, payload any, syncNow bool) error {
 	if err != nil {
 		return err
 	}
+	switch typ {
+	case events.ToolCallIntended:
+		failpoint.SetPendingEvent("intent")
+	case events.ToolCallFinished:
+		failpoint.SetPendingEvent("result")
+	default:
+		failpoint.SetPendingEvent("")
+	}
+	defer failpoint.SetPendingEvent("")
 	seq, err := r.wal.Append(raw)
 	if err != nil {
 		return err

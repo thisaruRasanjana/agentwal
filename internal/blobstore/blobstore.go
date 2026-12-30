@@ -8,6 +8,8 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+
+	"github.com/thisaruRasanjana/agentwal/internal/failpoint"
 )
 
 // Ref is a lowercase 64-character hex SHA-256 content address.
@@ -87,6 +89,11 @@ func (s *Store) Put(data []byte) (Ref, error) {
 		}
 	}()
 
+	failpoint.HitFunc("during_blob_write", func() {
+		if len(data) > 0 {
+			_ = writeAll(tmp, data[:len(data)/2])
+		}
+	})
 	if err := writeAll(tmp, data); err != nil {
 		closeErr := tmp.Close()
 		return "", errors.Join(err, closeErr)
@@ -112,6 +119,7 @@ func (s *Store) Put(data []byte) (Ref, error) {
 			return "", err
 		}
 	}
+	failpoint.Hit("after_blob_write_before_event_append")
 	return ref, nil
 }
 

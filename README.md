@@ -93,6 +93,7 @@ data/
 - **Schema versioning:** JSON envelopes carry a per-event-type `schema_version` independent of the segment format version.
 - **Canonical hashing:** `request_hash` uses SHA-256 over RFC 8785-style canonical JSON (sorted keys, no whitespace, HTML escaping disabled, `UseNumber`).
 - **Tail-only repair:** On recovery, a torn last record is truncated and an incomplete/zeroed trailing segment header is deleted (with parent directory `fsync`). Any corruption elsewhere is fatal.
+- **Process crash vs. power loss:** Failpoint crash tests use `os.Exit(137)`, which retains OS page-cache (unsynced) writes. That proves recovery from **process crashes**, **not power loss** — including for the `before_sync` failpoints.
 
 > **Framing note:** In `[length | crc32c | payload]` framing, a bit flip in a middle record's `length` field inside the *last* segment that leaves `remaining < length <= MaxRecordSize` is byte-for-byte indistinguishable from a torn write of a larger record. Flips in non-last segments, segment headers, or middle-record CRCs/payloads are always fatal; length flips either fail loudly or truncate to a strictly valid prefix, never returning a damaged record.
 

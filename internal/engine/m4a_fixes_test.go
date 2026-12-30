@@ -305,3 +305,86 @@ func TestRunRejectsExistingRunIDBeforeWritingAnything(t *testing.T) {
 		t.Fatalf("Run wrote unexpected files into existing run dir: %v", entries)
 	}
 }
+
+type cancelAfterSuccessTool struct {
+	name   string
+	cancel context.CancelFunc
+	calls  atomic.Int32
+}
+
+func (c *cancelAfterSuccessTool) Spec() tools.Spec {
+	return tools.Spec{Name: c.name, Description: c.name, EffectClass: events.EffectAtMostOnce}
+}
+
+func (c *cancelAfterSuccessTool) Execute(_ context.Context, _ tools.Call) (tools.Result, error) {
+	c.calls.Add(1)
+	c.cancel()
+	return tools.Result{Content: json.RawMessage(`{"committed":true}`)}, nil
+}
+
+func TestToolSuccessRecordedWhenParentContextCancelledMeanwhile(t *testing.T) {
+	dataDir := filepath.Join(t.TempDir(), "data")
+	runID := "run-cancel-after-success"
+	ctx, cancel := context.WithCancel(context.Background())
+
+	tool := &cancelAfterSuccessTool{name: "commit_once", cancel: cancel}
+	reg := tools.NewRegistry()
+	if err := reg.Register(tool); err != nil {
+		t.Fatalf("register: %v", err)
+	}
+	p := llm.NewScriptedProvider(
+		llm.Response{
+			Text:       "calling commit_once",
+			StopReason: "tool_use",
+			ToolCalls:  []llm.ToolCall{{Name: "commit_once", Args: json.RawMessage(`{}`)}},
+		},
+		llm.Response{Text: "after resume", StopReason: "end_turn"},
+	)
+
+	_, err := Run(ctx, Config{
+		DataDir:  dataDir,
+		RunID:    runID,
+		Task:     "commit then cancel",
+		Agent:    events.AgentConfig{Model: "m1", Tools: []string{"commit_once"}},
+		Provider: p,
+		Tools:    reg,
+	})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("err = %v, want context.Canceled", err)
+	}
+
+	envs, lerr := LoadEnvelopes(dataDir, runID)
+	if lerr != nil {
+		t.Fatalf("load envelopes: %v", lerr)
+	}
+	var finished *events.ToolCallFinishedPayload
+	for _, env := range envs {
+		if env.Type == events.ToolCallFinished {
+			pay, derr := events.DecodePayload[events.ToolCallFinishedPayload](env)
+			if derr != nil {
+				t.Fatalf("decode finished: %v", derr)
+			}
+			finished = &pay
+		}
+	}
+	if finished == nil {
+		t.Fatalf("expected successful ToolCallFinished to be recorded despite parent cancel")
+	}
+	if finished.Status != events.ToolStatusOK || string(finished.ResultRef.Inline) != `{"committed":true}` {
+		t.Fatalf("unexpected finished payload: %+v", finished)
+	}
+
+	// Resume must NOT re-run commit_once because its success was recorded.
+	res, rerr := Resume(context.Background(), ResumeConfig{
+		DataDir:  dataDir,
+		RunID:    runID,
+		Provider: llm.NewScriptedProvider(llm.Response{Text: "after resume", StopReason: "end_turn"}),
+		Tools:    reg,
+	})
+	if rerr != nil || res.State.Status != state.StatusCompleted {
+		t.Fatalf("resume failed: res=%+v err=%v", res, rerr)
+	}
+	if got := tool.calls.Load(); got != 1 {
+		t.Fatalf("commit_once called %d times, want 1", got)
+	}
+}

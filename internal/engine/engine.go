@@ -488,20 +488,26 @@ func (r *runner) doExecuteTools(ctx context.Context, allowedTools []string, plan
 				cancel()
 			}
 			// Never record a cancelled/expired parent context as a tool failure.
-			if r.parentCtx != nil && r.parentCtx.Err() != nil {
-				return r.parentCtx.Err()
-			}
-			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-				return r.appendEvent(events.DeadlineExceeded, events.DeadlineExceededPayload{
-					DeadlineMS: r.cfg.SessionDeadline.Milliseconds(),
-				}, true)
-			}
-			if toolTimedOut {
-				recorded := events.NormalizeEffectClass(p.EffectClass)
-				live := r.cfg.Tools.EffectClass(p.ToolName)
-				if !isSafeAutoRetry(recorded) || !isSafeAutoRetry(live) {
-					// Unknown outcome: leave ToolCallIntended pending and stop for attention.
-					return &errInDoubtTimeout{callID: p.CallID}
+			// However, if the tool already succeeded before returning, persist
+			// the result first so we never re-run a committed effect, then
+			// return the context error.
+			succeeded := execErr == nil && !execRes.IsError
+			if !succeeded {
+				if r.parentCtx != nil && r.parentCtx.Err() != nil {
+					return r.parentCtx.Err()
+				}
+				if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+					return r.appendEvent(events.DeadlineExceeded, events.DeadlineExceededPayload{
+						DeadlineMS: r.cfg.SessionDeadline.Milliseconds(),
+					}, true)
+				}
+				if toolTimedOut {
+					recorded := events.NormalizeEffectClass(p.EffectClass)
+					live := r.cfg.Tools.EffectClass(p.ToolName)
+					if !isSafeAutoRetry(recorded) || !isSafeAutoRetry(live) {
+						// Unknown outcome: leave ToolCallIntended pending and stop for attention.
+						return &errInDoubtTimeout{callID: p.CallID}
+					}
 				}
 			}
 			if execErr != nil {
@@ -535,6 +541,9 @@ func (r *runner) doExecuteTools(ctx context.Context, allowedTools []string, plan
 			DurationMS: durMS,
 		}, true); err != nil {
 			return err
+		}
+		if r.parentCtx != nil && r.parentCtx.Err() != nil {
+			return r.parentCtx.Err()
 		}
 	}
 	return nil

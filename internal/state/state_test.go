@@ -461,6 +461,56 @@ func TestRunNeedsAttentionStaysUntilAllInDoubtResolved(t *testing.T) {
 	}
 }
 
+func TestNeedsAttentionLeavesWhenLastInDoubtReconciledOrReIntended(t *testing.T) {
+	base, err := Fold([]events.Envelope{
+		mustEnv(t, 1, events.RunStarted, events.RunStartedPayload{Task: "reconcile me"}),
+		mustEnv(t, 2, events.LLMRequested, events.LLMRequestedPayload{Step: 1, RequestHash: "r1"}),
+		mustEnv(t, 3, events.LLMResponded, events.LLMRespondedPayload{
+			Step:       1,
+			StopReason: "tool_use",
+			ToolCalls:  []events.RequestedToolCall{{CallID: "s1-c0", Position: 0, ToolName: "rec"}},
+		}),
+		mustEnv(t, 4, events.ToolCallIntended, events.ToolCallIntendedPayload{
+			Calls: []events.ToolCallIntent{{CallID: "s1-c0", Step: 1, Position: 0, ToolName: "rec", EffectClass: events.EffectReconcilable, IdempotencyKey: "k0", Attempt: 1}},
+		}),
+		mustEnv(t, 5, events.RunNeedsAttention, events.RunNeedsAttentionPayload{
+			CallIDs: []string{"s1-c0"},
+			Reason:  "reconcile failed",
+		}),
+	})
+	if err != nil {
+		t.Fatalf("fold base: %v", err)
+	}
+
+	// Case 1: found via Reconcile -> ToolCallFinished(reconciled=true) leaves needs_attention.
+	reconciled, err := Apply(base, mustEnv(t, 6, events.ToolCallFinished, events.ToolCallFinishedPayload{
+		CallID: "s1-c0", Attempt: 1, Status: events.ToolStatusOK, Reconciled: true,
+	}))
+	if err != nil {
+		t.Fatalf("apply reconciled finished: %v", err)
+	}
+	if reconciled.Status != StatusRunning {
+		t.Fatalf("after reconciling last in-doubt call: status = %q, want running", reconciled.Status)
+	}
+	if Decide(reconciled).Kind != ActionCallLLM {
+		t.Fatalf("decide after reconcile = %v, want ActionCallLLM", Decide(reconciled).Kind)
+	}
+
+	// Case 2: not found via Reconcile -> single-call ToolCallIntended leaves needs_attention.
+	reIntended, err := Apply(base, mustEnv(t, 6, events.ToolCallIntended, events.ToolCallIntendedPayload{
+		Calls: []events.ToolCallIntent{{CallID: "s1-c0", Step: 1, Position: 0, ToolName: "rec", EffectClass: events.EffectReconcilable, IdempotencyKey: "k0", Attempt: 1}},
+	}))
+	if err != nil {
+		t.Fatalf("apply re-intended: %v", err)
+	}
+	if reIntended.Status != StatusRunning {
+		t.Fatalf("after re-intending last in-doubt call: status = %q, want running", reIntended.Status)
+	}
+	if Decide(reIntended).Kind != ActionExecuteTools {
+		t.Fatalf("decide after re-intent = %v, want ActionExecuteTools", Decide(reIntended).Kind)
+	}
+}
+
 func TestDecideAutoRetriesOnlyPureAndIdempotent(t *testing.T) {
 	for _, tc := range []struct {
 		effect    events.EffectClass

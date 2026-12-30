@@ -296,6 +296,9 @@ func Apply(prev RunState, env events.Envelope) (RunState, error) {
 			cs.NextAttempt = intent.Attempt
 			cs.Status = CallIntended
 		}
+		if s.Status == StatusNeedsAttention && !s.hasInDoubtOrUnfinished() {
+			s.Status = StatusRunning
+		}
 		return s, nil
 
 	case events.ToolCallFinished:
@@ -317,6 +320,9 @@ func Apply(prev RunState, env events.Envelope) (RunState, error) {
 		cs.Reconciled = p.Reconciled
 		cs.ResultRef = p.ResultRef
 		cs.Status = CallFinished
+		if s.Status == StatusNeedsAttention && !s.hasInDoubtOrUnfinished() {
+			s.Status = StatusRunning
+		}
 		s.maybeFlushStepToolMessages()
 		return s, nil
 

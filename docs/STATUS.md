@@ -11,7 +11,8 @@
 - **PRs #4, #5, #6 + cancel-after-success fix (`main`, PR #7 `694456f`):** `AgentConfig.Tools` allowlist, `flock` + `IsLocked`, `engine.Resume`, parent ctx handling (recording tool success before returning cancelled parent ctx error), risky per-tool timeout stop, atomic `ErrRunExists`.
 - **M4b — Recovery, `ledger_append`, `Resolve`, retries (branch `m4b-recovery-resolve`, PR open targeting `main`):**
   - Added `run_needs_attention` event type (15 event types total: schema entry, reducer case, golden test, `obs` `inspect` rendering) so `needs_attention` survives restarts and appears in `inspect`.
-  - Fixed `state.Apply(ResolveRetry)` so the run stays in `needs_attention` until **no** call is in doubt.
+  - Fixed `state.Apply` (`ToolCallIntended`, `ToolCallFinished`, and `ResolveRetry`) so `needs_attention` stays active while any call is in doubt and clears cleanly when the last in-doubt call is reconciled, re-intended, or resolved (replay-deterministic).
+  - Fixed `engine.doExecuteTools` so a retryable error from a `Reconcilable` tool on its **final attempt** still runs `Reconcile` before recording a terminal result (found → `reconciled: true`; not found → terminal error; reconcile error → `run_needs_attention`).
   - Fixed `state.Decide` so retryable errors auto-retry only for `Pure`/`Idempotent` (and return `ActionWait` while pending step calls remain unresolved).
   - Added `internal/tools/ledger.go` (`ledger_append`, `Reconcilable`): file lock (`flock`), counts only complete newline-terminated JSON lines, repairs a torn trailing line before appending, deduplicates by `idempotency_key`.
   - Added `engine.Resolve` (validates required fields, preserves `IdempotencyKey` on `retry`, returns remaining in-doubt call IDs).

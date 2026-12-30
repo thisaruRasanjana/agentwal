@@ -549,7 +549,7 @@ func (r *runner) doExecuteTools(ctx context.Context, allowedTools []string, plan
 
 		// Retryable error policy:
 		//   - Pure / Idempotent: record Retryable=true if attempts remain (state.Decide retries).
-		//   - Reconcilable: record Retryable=true, then Reconcile FIRST before any retry.
+		//   - Reconcilable: ALWAYS Reconcile first — including on the final attempt.
 		//   - AtMostOnce / unknown: NEVER auto-retry; persist needs_attention.
 		retryable := res.IsError && res.Retryable && p.Attempt < maxAtt
 		if res.IsError && res.Retryable && !isSafeAutoRetry(eff) && eff != events.EffectReconcilable {
@@ -557,6 +557,63 @@ func (r *runner) doExecuteTools(ctx context.Context, allowedTools []string, plan
 				callIDs: []string{p.CallID},
 				reason:  fmt.Sprintf("retryable error on %s tool %s requires operator review", eff, p.ToolName),
 			}
+		}
+
+		// Final attempt of a Reconcilable tool returning a retryable error:
+		// Reconcile BEFORE writing a terminal ToolCallFinished so a committed
+		// effect is recorded as reconciled and a failed Reconcile stays in doubt.
+		if res.IsError && res.Retryable && eff == events.EffectReconcilable && p.Attempt >= maxAtt {
+			cs := &state.CallState{
+				CallID:         p.CallID,
+				ProviderCallID: p.ProviderCallID,
+				Step:           p.Step,
+				Position:       p.Position,
+				ToolName:       p.ToolName,
+				ArgsRef:        p.ArgsRef,
+				EffectClass:    eff,
+				IdempotencyKey: p.IdempotencyKey,
+				Attempt:        p.Attempt,
+			}
+			recRes, found, rerr := r.reconcileCall(ctx, cs)
+			if rerr != nil {
+				if r.parentCtx != nil && r.parentCtx.Err() != nil {
+					return r.parentCtx.Err()
+				}
+				return &errNeedsAttention{
+					callIDs: []string{p.CallID},
+					reason:  fmt.Sprintf("reconcile failed for %s: %v", p.ToolName, rerr),
+				}
+			}
+			if found {
+				rc := recRes.Content
+				if len(rc) == 0 {
+					rc = json.RawMessage(`null`)
+				}
+				rcRef, err := r.storeRef(rc)
+				if err != nil {
+					return err
+				}
+				stStr := events.ToolStatusOK
+				if recRes.IsError {
+					stStr = events.ToolStatusError
+				}
+				if err := r.appendEvent(events.ToolCallFinished, events.ToolCallFinishedPayload{
+					CallID:     p.CallID,
+					Attempt:    p.Attempt,
+					Status:     stStr,
+					Retryable:  false,
+					Reconciled: true,
+					ResultRef:  rcRef,
+					DurationMS: 0,
+				}, true); err != nil {
+					return err
+				}
+				if r.parentCtx != nil && r.parentCtx.Err() != nil {
+					return r.parentCtx.Err()
+				}
+				continue
+			}
+			// Not found: fall through and record the terminal error (retryable=false).
 		}
 
 		content := res.Content

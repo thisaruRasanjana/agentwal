@@ -398,3 +398,195 @@ func TestResolveValidation(t *testing.T) {
 		t.Fatalf("expected error when failed missing ErrorMessage")
 	}
 }
+
+func TestResumeLeavesNeedsAttentionForSingleInDoubtReconcilableAndCompletes(t *testing.T) {
+	for _, found := range []bool{true, false} {
+		name := "not_found_reexec"
+		if found {
+			name = "found_reconciled"
+		}
+		t.Run(name, func(t *testing.T) {
+			dataDir := filepath.Join(t.TempDir(), "data")
+			runID := "run-rec-only-" + name
+			recTool := &flakyReconcilableTool{name: "rec_only", reconcileErrs: 0, found: found}
+			reg := tools.NewRegistry()
+			_ = reg.Register(recTool)
+
+			agentCfg := events.AgentConfig{Model: "m1", Tools: []string{"rec_only"}}
+			cfgHash, _ := events.CanonicalHash(agentCfg)
+			seedRun(t, dataDir, runID, agentCfg,
+				mustEvent(t, 1, events.RunStarted, events.RunStartedPayload{Task: "single rec", Config: agentCfg, ConfigHash: cfgHash}),
+				mustEvent(t, 2, events.LLMRequested, events.LLMRequestedPayload{Step: 1, RequestHash: "r1", RequestRef: events.InlineRef(`{}`)}),
+				mustEvent(t, 3, events.LLMResponded, events.LLMRespondedPayload{
+					Step:        1,
+					ResponseRef: events.InlineRef(`{"text":"call rec"}`),
+					StopReason:  "tool_use",
+					ToolCalls:   []events.RequestedToolCall{{CallID: "s1-c0", Position: 0, ToolName: "rec_only", ArgsRef: events.InlineRef(`{}`)}},
+				}),
+				mustEvent(t, 4, events.ToolCallIntended, events.ToolCallIntendedPayload{
+					Calls: []events.ToolCallIntent{{CallID: "s1-c0", Step: 1, Position: 0, ToolName: "rec_only", ArgsRef: events.InlineRef(`{}`), EffectClass: events.EffectReconcilable, IdempotencyKey: IdempotencyKey(runID, "s1-c0"), Attempt: 1}},
+				}),
+				mustEvent(t, 5, events.RunNeedsAttention, events.RunNeedsAttentionPayload{
+					CallIDs: []string{"s1-c0"},
+					Reason:  "previous reconcile failed",
+				}),
+			)
+
+			res, err := Resume(context.Background(), ResumeConfig{
+				DataDir:  dataDir,
+				RunID:    runID,
+				Provider: llm.NewScriptedProvider(llm.Response{Text: "all done", StopReason: "end_turn"}),
+				Tools:    reg,
+			})
+			if err != nil {
+				t.Fatalf("resume err = %v", err)
+			}
+			if res.State.Status != state.StatusCompleted || res.FinalText != "all done" {
+				t.Fatalf("status=%q final=%q, want completed/'all done'", res.State.Status, res.FinalText)
+			}
+			if found {
+				if !res.State.Calls["s1-c0"].Reconciled || recTool.execCalls != 0 {
+					t.Fatalf("expected reconciled=true and 0 execs, got reconciled=%v execs=%d", res.State.Calls["s1-c0"].Reconciled, recTool.execCalls)
+				}
+			} else {
+				if recTool.reconciles != 1 || recTool.execCalls != 1 {
+					t.Fatalf("expected 1 reconcile + 1 exec, got reconciles=%d execs=%d", recTool.reconciles, recTool.execCalls)
+				}
+			}
+
+			// Replaying the log must yield the exact same Completed status.
+			envs, err := LoadEnvelopes(dataDir, runID)
+			if err != nil {
+				t.Fatalf("load envelopes: %v", err)
+			}
+			replayed, err := state.Fold(envs)
+			if err != nil {
+				t.Fatalf("replay fold: %v", err)
+			}
+			if replayed.Status != state.StatusCompleted {
+				t.Fatalf("replayed status = %q, want completed", replayed.Status)
+			}
+		})
+	}
+}
+
+func TestReconcilableRetryableErrorOnFinalAttemptStillReconciles(t *testing.T) {
+	noSleep := func(context.Context, time.Duration) error { return nil }
+	finalErr := tools.Result{Content: json.RawMessage(`{"error":"final-attempt-timeout"}`), IsError: true, Retryable: true}
+
+	t.Run("found_records_reconciled_result", func(t *testing.T) {
+		ft := &flakyReconcilableTool{
+			name:        "rec_final",
+			found:       true,
+			execResults: []tools.Result{finalErr},
+		}
+		// Force MaxAttempts: 1 via a wrapper so attempt 1 is the final attempt.
+		tool := &maxAttemptWrapper{Tool: ft, Reconciler: ft, maxAtt: 1}
+		reg := tools.NewRegistry()
+		_ = reg.Register(tool)
+
+		res, err := Run(context.Background(), Config{
+			DataDir: filepath.Join(t.TempDir(), "data"),
+			Task:    "final attempt found",
+			Agent:   events.AgentConfig{Model: "m1", Tools: []string{"rec_final"}},
+			Provider: llm.NewScriptedProvider(
+				llm.Response{Text: "call", StopReason: "tool_use", ToolCalls: []llm.ToolCall{{Name: "rec_final", Args: json.RawMessage(`{}`)}}},
+				llm.Response{Text: "done", StopReason: "end_turn"},
+			),
+			Tools: reg,
+			Sleep: noSleep,
+		})
+		if err != nil || res.State.Status != state.StatusCompleted {
+			t.Fatalf("got status=%q err=%v, want completed", res.State.Status, err)
+		}
+		cs := res.State.Calls["s1-c0"]
+		if ft.reconciles != 1 || !cs.Reconciled || cs.ResultStatus != events.ToolStatusOK {
+			t.Fatalf("expected reconciled ok result, got reconciles=%d cs=%+v", ft.reconciles, cs)
+		}
+	})
+
+	t.Run("not_found_records_error", func(t *testing.T) {
+		ft := &flakyReconcilableTool{
+			name:        "rec_final",
+			found:       false,
+			execResults: []tools.Result{finalErr},
+		}
+		tool := &maxAttemptWrapper{Tool: ft, Reconciler: ft, maxAtt: 1}
+		reg := tools.NewRegistry()
+		_ = reg.Register(tool)
+
+		res, err := Run(context.Background(), Config{
+			DataDir: filepath.Join(t.TempDir(), "data"),
+			Task:    "final attempt not found",
+			Agent:   events.AgentConfig{Model: "m1", Tools: []string{"rec_final"}},
+			Provider: llm.NewScriptedProvider(
+				llm.Response{Text: "call", StopReason: "tool_use", ToolCalls: []llm.ToolCall{{Name: "rec_final", Args: json.RawMessage(`{}`)}}},
+				llm.Response{Text: "done after err", StopReason: "end_turn"},
+			),
+			Tools: reg,
+			Sleep: noSleep,
+		})
+		if err != nil || res.State.Status != state.StatusCompleted {
+			t.Fatalf("got status=%q err=%v, want completed", res.State.Status, err)
+		}
+		cs := res.State.Calls["s1-c0"]
+		if ft.reconciles != 1 || cs.ResultStatus != events.ToolStatusError || cs.Retryable || cs.Reconciled {
+			t.Fatalf("expected terminal error after not-found reconcile, got reconciles=%d cs=%+v", ft.reconciles, cs)
+		}
+	})
+
+	t.Run("reconcile_error_needs_attention", func(t *testing.T) {
+		ft := &flakyReconcilableTool{
+			name:          "rec_final",
+			reconcileErrs: 10,
+			execResults:   []tools.Result{finalErr},
+		}
+		tool := &maxAttemptWrapper{Tool: ft, Reconciler: ft, maxAtt: 1}
+		reg := tools.NewRegistry()
+		_ = reg.Register(tool)
+
+		dataDir := filepath.Join(t.TempDir(), "data")
+		res, err := Run(context.Background(), Config{
+			DataDir:              dataDir,
+			Task:                 "final attempt reconcile err",
+			Agent:                events.AgentConfig{Model: "m1", Tools: []string{"rec_final"}},
+			MaxReconcileAttempts: 2,
+			Sleep:                noSleep,
+			Provider: llm.NewScriptedProvider(
+				llm.Response{Text: "call", StopReason: "tool_use", ToolCalls: []llm.ToolCall{{Name: "rec_final", Args: json.RawMessage(`{}`)}}},
+				llm.Response{Text: "must not reach"},
+			),
+			Tools: reg,
+		})
+		if err != nil {
+			t.Fatalf("run err = %v", err)
+		}
+		if res.State.Status != state.StatusNeedsAttention {
+			t.Fatalf("status = %q, want needs_attention", res.State.Status)
+		}
+		if ft.execCalls != 1 || ft.reconciles != 2 {
+			t.Fatalf("expected 1 exec + 2 reconcile attempts, got exec=%d rec=%d", ft.execCalls, ft.reconciles)
+		}
+		envs, lerr := LoadEnvelopes(dataDir, res.RunID)
+		if lerr != nil {
+			t.Fatalf("load envelopes: %v", lerr)
+		}
+		for _, env := range envs {
+			if env.Type == events.ToolCallFinished {
+				t.Fatalf("ToolCallFinished must NOT be recorded when final-attempt reconcile fails")
+			}
+		}
+	})
+}
+
+type maxAttemptWrapper struct {
+	tools.Tool
+	tools.Reconciler
+	maxAtt int
+}
+
+func (w *maxAttemptWrapper) Spec() tools.Spec {
+	s := w.Tool.Spec()
+	s.MaxAttempts = w.maxAtt
+	return s
+}

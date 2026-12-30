@@ -239,7 +239,7 @@ func TestResumeRetriesPureAndIdempotentWithSameIdempotencyKey(t *testing.T) {
 	}
 }
 
-func TestResumeStopsOnReconcilableAndAtMostOnceWithoutRetrying(t *testing.T) {
+func TestResumeStopsOnAtMostOnceAndReconcilesReconcilable(t *testing.T) {
 	for _, eff := range []events.EffectClass{events.EffectReconcilable, events.EffectAtMostOnce, ""} {
 		name := string(eff)
 		if name == "" {
@@ -270,7 +270,7 @@ func TestResumeStopsOnReconcilableAndAtMostOnceWithoutRetrying(t *testing.T) {
 				}),
 			)
 
-			p := llm.NewScriptedProvider(llm.Response{Text: "should not reach"})
+			p := llm.NewScriptedProvider(llm.Response{Text: "after reconcile", StopReason: "end_turn"})
 			res, err := Resume(context.Background(), ResumeConfig{
 				DataDir:  dataDir,
 				RunID:    runID,
@@ -279,6 +279,14 @@ func TestResumeStopsOnReconcilableAndAtMostOnceWithoutRetrying(t *testing.T) {
 			})
 			if err != nil {
 				t.Fatalf("resume %s: unexpected err = %v", name, err)
+			}
+			if eff == events.EffectReconcilable {
+				// M4b: Reconcilable invokes Reconcile first; stubTool returns found=false,
+				// so engine re-executes once and completes.
+				if tool.reconciles != 1 || tool.callCount() != 1 || res.State.Status != state.StatusCompleted {
+					t.Fatalf("reconcilable: reconciles=%d calls=%d status=%q", tool.reconciles, tool.callCount(), res.State.Status)
+				}
+				return
 			}
 			if res.State.Status != state.StatusNeedsAttention {
 				t.Fatalf("status = %q, want %q", res.State.Status, state.StatusNeedsAttention)
@@ -293,7 +301,7 @@ func TestResumeStopsOnReconcilableAndAtMostOnceWithoutRetrying(t *testing.T) {
 				t.Fatalf("%s tool MUST NOT be retried on resume (got %d calls)", name, tool.callCount())
 			}
 			if tool.reconciles != 0 {
-				t.Fatalf("Reconcile MUST NOT run in M4a (got %d calls)", tool.reconciles)
+				t.Fatalf("Reconcile MUST NOT run on %s (got %d calls)", name, tool.reconciles)
 			}
 			if len(p.Requests()) != 0 {
 				t.Fatalf("provider MUST NOT be called when stopped in NeedsAttention")

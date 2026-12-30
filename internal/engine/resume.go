@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"sort"
@@ -19,24 +20,31 @@ import (
 // does not match the hash recorded in the pending LLMRequested event.
 var ErrNondeterminism = errors.New("engine: nondeterministic request hash mismatch")
 
+const defaultMaxReconcileAttempts = 3
+
 // ResumeConfig configures Resume for an existing run.
 type ResumeConfig struct {
-	DataDir         string
-	RunID           string
-	SessionDeadline time.Duration
-	SyncMode        eventlog.SyncMode
-	SegmentBytes    int64
-	BlobThreshold   int
-	Provider        llm.Provider
-	Tools           *tools.Registry
-	Clock           func() time.Time
+	DataDir              string
+	RunID                string
+	SessionDeadline      time.Duration
+	SyncMode             eventlog.SyncMode
+	SegmentBytes         int64
+	BlobThreshold        int
+	MaxReconcileAttempts int
+	Sleep                func(ctx context.Context, d time.Duration) error
+	Provider             llm.Provider
+	Tools                *tools.Registry
+	Clock                func() time.Time
 }
 
 // Resume takes the run lock, repairs any torn tail, folds the log, appends
 // RunResumed, verifies any pending LLM request hash, and recovers in-doubt calls:
 //   - Pure and Idempotent calls are re-executed with the same idempotency key.
-//   - Reconcilable and AtMostOnce (or unknown) calls STOP in NeedsAttention
-//     without retrying or invoking Reconcile (M4b adds Reconcile & resolve).
+//   - Reconcilable calls (including persisted CallInDoubt and retryable
+//     CallFinished calls) invoke Reconcile with backoff; never falls through
+//     to Execute on error.
+//   - AtMostOnce / unknown / failed-Reconcile calls are persisted via
+//     RunNeedsAttention with ALL unresolved call IDs reported.
 func Resume(ctx context.Context, cfg ResumeConfig) (res RunResult, err error) {
 	if cfg.Provider == nil {
 		return RunResult{}, errors.New("engine: nil provider")
@@ -49,6 +57,9 @@ func Resume(ctx context.Context, cfg ResumeConfig) (res RunResult, err error) {
 	}
 	if cfg.BlobThreshold <= 0 {
 		cfg.BlobThreshold = defaultBlobThreshold
+	}
+	if cfg.MaxReconcileAttempts <= 0 {
+		cfg.MaxReconcileAttempts = defaultMaxReconcileAttempts
 	}
 	clock := cfg.Clock
 	if clock == nil {
@@ -88,15 +99,17 @@ func Resume(ctx context.Context, cfg ResumeConfig) (res RunResult, err error) {
 	r := &runner{
 		runID: cfg.RunID,
 		cfg: Config{
-			DataDir:         cfg.DataDir,
-			RunID:           cfg.RunID,
-			SessionDeadline: cfg.SessionDeadline,
-			SyncMode:        cfg.SyncMode,
-			SegmentBytes:    cfg.SegmentBytes,
-			BlobThreshold:   cfg.BlobThreshold,
-			Provider:        cfg.Provider,
-			Tools:           cfg.Tools,
-			Clock:           clock,
+			DataDir:              cfg.DataDir,
+			RunID:                cfg.RunID,
+			SessionDeadline:      cfg.SessionDeadline,
+			SyncMode:             cfg.SyncMode,
+			SegmentBytes:         cfg.SegmentBytes,
+			BlobThreshold:        cfg.BlobThreshold,
+			MaxReconcileAttempts: cfg.MaxReconcileAttempts,
+			Sleep:                cfg.Sleep,
+			Provider:             cfg.Provider,
+			Tools:                cfg.Tools,
+			Clock:                clock,
 		},
 		wal:           wal,
 		bs:            bs,
@@ -105,19 +118,7 @@ func Resume(ctx context.Context, cfg ResumeConfig) (res RunResult, err error) {
 		parentCtx:     ctx,
 	}
 
-	recs, err := wal.Read(1)
-	if err != nil {
-		return RunResult{}, err
-	}
-	envs := make([]events.Envelope, 0, len(recs))
-	for _, rec := range recs {
-		env, err := events.Decode(rec.Payload)
-		if err != nil {
-			return RunResult{}, fmt.Errorf("engine: decode seq %d: %w", rec.Seq, err)
-		}
-		envs = append(envs, env)
-	}
-	st, err := state.Fold(envs)
+	st, err := r.foldFromWAL()
 	if err != nil {
 		return RunResult{}, err
 	}
@@ -134,19 +135,49 @@ func Resume(ctx context.Context, cfg ResumeConfig) (res RunResult, err error) {
 		return RunResult{}, err
 	}
 
-	// Re-check in-doubt tool calls (durable intent with no result).
-	// Until M4b lands, stop on Reconcilable and AtMostOnce (and unknown) calls
-	// and NEVER retry them.
-	stopIDs := findNonRetryableInDoubt(st, cfg.Tools)
-	if len(stopIDs) > 0 {
+	sessCtx := ctx
+	var cancel context.CancelFunc
+	if cfg.SessionDeadline > 0 {
+		sessCtx, cancel = context.WithTimeout(ctx, cfg.SessionDeadline)
+		defer cancel()
+	}
+
+	st, err = r.foldFromWAL()
+	if err != nil {
+		return RunResult{}, err
+	}
+
+	// Recover all in-doubt calls (including persisted CallInDoubt Reconcilable calls).
+	stillInDoubt, err := r.recoverInDoubt(sessCtx, st)
+	if err != nil {
+		return RunResult{}, err
+	}
+	if len(stillInDoubt) > 0 {
+		if err := r.appendEvent(events.RunNeedsAttention, events.RunNeedsAttentionPayload{
+			CallIDs: stillInDoubt,
+			Reason:  "unresolved in-doubt tool call(s)",
+		}, true); err != nil {
+			return RunResult{}, err
+		}
+		updated, err := r.foldFromWAL()
+		if err != nil {
+			return RunResult{}, err
+		}
 		return RunResult{
 			RunID:        cfg.RunID,
-			State:        state.MarkInDoubt(st, stopIDs),
-			InDoubtCalls: stopIDs,
+			State:        updated,
+			InDoubtCalls: stillInDoubt,
 		}, nil
 	}
 
-	// Re-check pending LLMRequested hash before calling the provider.
+	st, err = r.foldFromWAL()
+	if err != nil {
+		return RunResult{}, err
+	}
+
+	// If every CallInDoubt call just reconciled or resolved cleanly, flip back to Running
+	// by continuing via loop (note: if Status is still NeedsAttention because an earlier
+	// RunNeedsAttention had all calls resolved via Reconcile, mark state clear via ToolCallFinished!).
 	if st.PendingLLM != nil {
 		req, err := r.buildLLMRequest(st)
 		if err != nil {
@@ -164,44 +195,197 @@ func Resume(ctx context.Context, cfg ResumeConfig) (res RunResult, err error) {
 		}
 	}
 
-	sessCtx := ctx
-	var cancel context.CancelFunc
-	if cfg.SessionDeadline > 0 {
-		sessCtx, cancel = context.WithTimeout(ctx, cfg.SessionDeadline)
-		defer cancel()
-	}
-
 	return r.loop(sessCtx)
 }
 
-func findNonRetryableInDoubt(st state.RunState, reg *tools.Registry) []string {
-	var calls []*state.CallState
+func (r *runner) recoverInDoubt(ctx context.Context, st state.RunState) ([]string, error) {
+	var candidates []*state.CallState
 	for _, cs := range st.Calls {
-		if cs.Status != state.CallIntended {
-			continue
-		}
-		// Check both the recorded effect class on intent and the live registry
-		// class; if either is non-Pure/Idempotent, fail closed and stop.
-		recorded := events.NormalizeEffectClass(cs.EffectClass)
-		live := reg.EffectClass(cs.ToolName)
-		if !isSafeAutoRetry(recorded) || !isSafeAutoRetry(live) {
-			calls = append(calls, cs)
+		switch cs.Status {
+		case state.CallIntended, state.CallInDoubt:
+			candidates = append(candidates, cs)
+		case state.CallFinished:
+			if cs.Retryable && effectiveEffectClass(cs.EffectClass, r.cfg.Tools.EffectClass(cs.ToolName)) == events.EffectReconcilable {
+				candidates = append(candidates, cs)
+			}
 		}
 	}
-	sort.Slice(calls, func(i, j int) bool {
-		if calls[i].Step != calls[j].Step {
-			return calls[i].Step < calls[j].Step
+	sort.Slice(candidates, func(i, j int) bool {
+		if candidates[i].Step != candidates[j].Step {
+			return candidates[i].Step < candidates[j].Step
 		}
-		if calls[i].Position != calls[j].Position {
-			return calls[i].Position < calls[j].Position
+		if candidates[i].Position != candidates[j].Position {
+			return candidates[i].Position < candidates[j].Position
 		}
-		return calls[i].CallID < calls[j].CallID
+		return candidates[i].CallID < candidates[j].CallID
 	})
-	ids := make([]string, 0, len(calls))
-	for _, cs := range calls {
-		ids = append(ids, cs.CallID)
+
+	var stillInDoubt []string
+	for _, cs := range candidates {
+		eff := effectiveEffectClass(cs.EffectClass, r.cfg.Tools.EffectClass(cs.ToolName))
+		switch eff {
+		case events.EffectPure, events.EffectIdempotent:
+			// Safe to re-run inside r.loop with the same idempotency key.
+			if cs.Status == state.CallInDoubt {
+				if err := r.appendSingleIntent(cs, max(cs.Attempt, 1)); err != nil {
+					return nil, err
+				}
+			}
+		case events.EffectReconcilable:
+			res, found, err := r.reconcileCall(ctx, cs)
+			if err != nil {
+				if r.parentCtx != nil && r.parentCtx.Err() != nil {
+					return nil, r.parentCtx.Err()
+				}
+				stillInDoubt = append(stillInDoubt, cs.CallID)
+				continue
+			}
+			if found {
+				content := res.Content
+				if len(content) == 0 {
+					content = json.RawMessage(`null`)
+				}
+				resRef, err := r.storeRef(content)
+				if err != nil {
+					return nil, err
+				}
+				status := events.ToolStatusOK
+				if res.IsError {
+					status = events.ToolStatusError
+				}
+				if err := r.appendEvent(events.ToolCallFinished, events.ToolCallFinishedPayload{
+					CallID:     cs.CallID,
+					Attempt:    max(cs.Attempt, 1),
+					Status:     status,
+					Retryable:  false,
+					Reconciled: true,
+					ResultRef:  resRef,
+					DurationMS: 0,
+				}, true); err != nil {
+					return nil, err
+				}
+				continue
+			}
+			// Not found: safe to execute / retry with same idempotency key.
+			if cs.Status == state.CallFinished && cs.Retryable {
+				if err := r.appendSingleIntent(cs, cs.Attempt+1); err != nil {
+					return nil, err
+				}
+			} else if cs.Status == state.CallInDoubt {
+				if err := r.appendSingleIntent(cs, max(cs.Attempt, 1)); err != nil {
+					return nil, err
+				}
+			}
+		default:
+			// AtMostOnce or unknown: NEVER retry automatically.
+			stillInDoubt = append(stillInDoubt, cs.CallID)
+		}
 	}
-	return ids
+	return stillInDoubt, nil
+}
+
+func (r *runner) reconcileCall(ctx context.Context, cs *state.CallState) (tools.Result, bool, error) {
+	tool, ok := r.cfg.Tools.Get(cs.ToolName)
+	if !ok {
+		return tools.Result{}, false, fmt.Errorf("engine: unknown reconcilable tool %q", cs.ToolName)
+	}
+	rec, ok := tool.(tools.Reconciler)
+	if !ok {
+		return tools.Result{}, false, fmt.Errorf("engine: tool %q does not implement Reconciler", cs.ToolName)
+	}
+	argsRaw, err := r.resolveRef(cs.ArgsRef)
+	if err != nil {
+		return tools.Result{}, false, err
+	}
+	call := tools.Call{
+		CallID:         cs.CallID,
+		ProviderCallID: cs.ProviderCallID,
+		Name:           cs.ToolName,
+		Args:           argsRaw,
+		IdempotencyKey: cs.IdempotencyKey,
+		Attempt:        max(cs.Attempt, 1),
+	}
+
+	maxAtt := r.cfg.MaxReconcileAttempts
+	if maxAtt <= 0 {
+		maxAtt = defaultMaxReconcileAttempts
+	}
+	sleepFn := r.cfg.Sleep
+	if sleepFn == nil {
+		sleepFn = defaultSleep
+	}
+
+	var lastErr error
+	for att := 1; att <= maxAtt; att++ {
+		if r.parentCtx != nil && r.parentCtx.Err() != nil {
+			return tools.Result{}, false, r.parentCtx.Err()
+		}
+		res, found, err := rec.Reconcile(ctx, call)
+		if err == nil {
+			return res, found, nil
+		}
+		if r.parentCtx != nil && r.parentCtx.Err() != nil {
+			return tools.Result{}, false, r.parentCtx.Err()
+		}
+		lastErr = err
+		if att < maxAtt {
+			delay := min(10*time.Millisecond<<uint(att-1), time.Second)
+			if serr := sleepFn(ctx, delay); serr != nil {
+				return tools.Result{}, false, serr
+			}
+		}
+	}
+	return tools.Result{}, false, lastErr
+}
+
+func (r *runner) appendSingleIntent(cs *state.CallState, attempt int) error {
+	return r.appendEvent(events.ToolCallIntended, events.ToolCallIntendedPayload{
+		Calls: []events.ToolCallIntent{{
+			CallID:         cs.CallID,
+			ProviderCallID: cs.ProviderCallID,
+			Step:           cs.Step,
+			Position:       cs.Position,
+			ToolName:       cs.ToolName,
+			ArgsRef:        cs.ArgsRef,
+			EffectClass:    effectiveEffectClass(cs.EffectClass, r.cfg.Tools.EffectClass(cs.ToolName)),
+			IdempotencyKey: cs.IdempotencyKey,
+			Attempt:        attempt,
+		}},
+	}, true)
+}
+
+func defaultSleep(ctx context.Context, d time.Duration) error {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-t.C:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// effectiveEffectClass picks the stricter (more conservative) class between
+// the recorded intent class and the live registry class.
+func effectiveEffectClass(recorded, live events.EffectClass) events.EffectClass {
+	rank := func(c events.EffectClass) int {
+		switch events.NormalizeEffectClass(c) {
+		case events.EffectPure:
+			return 0
+		case events.EffectIdempotent:
+			return 1
+		case events.EffectReconcilable:
+			return 2
+		default:
+			return 3
+		}
+	}
+	rc := events.NormalizeEffectClass(recorded)
+	lc := events.NormalizeEffectClass(live)
+	if rank(lc) > rank(rc) {
+		return lc
+	}
+	return rc
 }
 
 func isSafeAutoRetry(eff events.EffectClass) bool {

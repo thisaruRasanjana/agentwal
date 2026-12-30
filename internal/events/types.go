@@ -17,8 +17,9 @@ const (
 	LLMFailed        Type = "llm_failed"
 	ToolCallIntended Type = "tool_call_intended"
 	ToolCallFinished Type = "tool_call_finished"
-	ToolCallResolved Type = "tool_call_resolved"
-	ForkPoint        Type = "fork_point"
+	ToolCallResolved  Type = "tool_call_resolved"
+	RunNeedsAttention Type = "run_needs_attention"
+	ForkPoint         Type = "fork_point"
 	BudgetExceeded   Type = "budget_exceeded"
 	DeadlineExceeded Type = "deadline_exceeded"
 	RunCompleted     Type = "run_completed"
@@ -36,8 +37,9 @@ var CurrentSchemaVersions = map[Type]int{
 	LLMFailed:        1,
 	ToolCallIntended: 1,
 	ToolCallFinished: 1,
-	ToolCallResolved: 1,
-	ForkPoint:        1,
+	ToolCallResolved:  1,
+	RunNeedsAttention: 1,
+	ForkPoint:         1,
 	BudgetExceeded:   1,
 	DeadlineExceeded: 1,
 	RunCompleted:     1,
@@ -211,6 +213,13 @@ type ToolCallResolvedPayload struct {
 	ResultText   string `json:"result_text,omitempty"`
 	ErrorMessage string `json:"error_message,omitempty"`
 	Note         string `json:"note,omitempty"`
+}
+
+// RunNeedsAttentionPayload persists unresolved in-doubt tool calls so
+// needs_attention survives restarts and appears in inspect.
+type RunNeedsAttentionPayload struct {
+	CallIDs []string `json:"call_ids"`
+	Reason  string   `json:"reason"`
 }
 
 // ForkPointPayload is the payload for ForkPoint.

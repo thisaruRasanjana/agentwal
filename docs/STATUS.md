@@ -1,6 +1,6 @@
 # AgentWAL Status
 
-*Last updated: 2026-12-30 (branch `m4a-rollup-fix` targeting `main`).*
+*Last updated: 2026-12-30 (branch `m4b-recovery-resolve`, PR targeting `main`).*
 
 ## Done
 
@@ -8,9 +8,14 @@
 - **M1 — Event log (`main`, PR #1 `1eda583`):** `internal/eventlog` with `[length u32 | crc32c u32 | payload]` framing, Castagnoli CRC32C, segment header with its own CRC32C, 64 MiB default rotation, contiguous `seq` verification, tail-only repair (including deleting incomplete/zeroed trailing segment headers + dir `fsync`), sync modes, fault-injecting `FS`, fatal `fsync`/write poisoning, `MemoryLog`, lock-free `Verify`/`ReadAll`, and fuzz targets (`FuzzReadLog`, `FuzzReadArbitrary`).
 - **M2 — Blob store, events, reducer (`main`, PR #2 `42c0e00`):** `internal/blobstore`, `internal/events` (14 event types, per-event `schema_version`, fixed-point `TemperatureBPS`/`CostMicros`, `UseNumber`, RFC 8785-style canonical JSON/hash, fail-closed `NormalizeEffectClass`), and `internal/state` (pure `Apply`/`Fold`, clock-free `Decide`, AST import-ban test, position-ordered parallel tool flushing, golden tests).
 - **M3 — Engine happy path (`main`, PR #3 `3e018b7`):** `internal/llm`, `internal/tools` (`calc`, `fs_read`, `fs_write`), `internal/obs` (timeline for all 14 event types), `internal/engine` (`Run`, atomic `meta.json`, > 4 KiB blob offloading, engine-assigned `call_id`/`idempotency_key`, atomic batch intents, deterministic budgets, per-session deadline, `LoadEnvelopes`, `VerifyRun`), and `cmd/agentwal` (`run`, `inspect`, `verify-log`).
-- **PRs #4, #5, #6 + cancel-after-success fix (branch `m4a-rollup-fix`, PR targeting `main`):**
-  - Rolled up PR #4 (`AgentConfig.Tools` allowlist), PR #5 (`flock`, `IsLocked`, `engine.Resume`), and PR #6 (parent ctx cancel/deadline, risky per-tool timeout stops in `NeedsAttention`, atomic `ErrRunExists`) which had merged into their stacked base branches rather than `main`.
-  - Added fix + test (`TestToolSuccessRecordedWhenParentContextCancelledMeanwhile`): if a tool returns success (`err == nil && !IsError`) and the parent context was cancelled meanwhile, `ToolCallFinished` is durably recorded first, then `parentCtx.Err()` is returned.
+- **PRs #4, #5, #6 + cancel-after-success fix (`main`, PR #7 `694456f`):** `AgentConfig.Tools` allowlist, `flock` + `IsLocked`, `engine.Resume`, parent ctx handling (recording tool success before returning cancelled parent ctx error), risky per-tool timeout stop, atomic `ErrRunExists`.
+- **M4b — Recovery, `ledger_append`, `Resolve`, retries (branch `m4b-recovery-resolve`, PR open targeting `main`):**
+  - Added `run_needs_attention` event type (15 event types total: schema entry, reducer case, golden test, `obs` `inspect` rendering) so `needs_attention` survives restarts and appears in `inspect`.
+  - Fixed `state.Apply(ResolveRetry)` so the run stays in `needs_attention` until **no** call is in doubt.
+  - Fixed `state.Decide` so retryable errors auto-retry only for `Pure`/`Idempotent` (and return `ActionWait` while pending step calls remain unresolved).
+  - Added `internal/tools/ledger.go` (`ledger_append`, `Reconcilable`): file lock (`flock`), counts only complete newline-terminated JSON lines, repairs a torn trailing line before appending, deduplicates by `idempotency_key`.
+  - Added `engine.Resolve` (validates required fields, preserves `IdempotencyKey` on `retry`, returns remaining in-doubt call IDs).
+  - Updated `engine.Resume` & `engine.doExecuteTools`: retries `Reconcile` with backoff for `Reconcilable` calls (including persisted `CallInDoubt` and retryable `CallFinished` calls — never falling through to `Execute`), reports **all** unresolved call IDs, routes `AtMostOnce` retryable errors and unknown-outcome timeouts to persisted `run_needs_attention`, and auto-retries `Pure`/`Idempotent` up to `max_attempts`.
   - Latest run: `go vet ./...` and `go test -race -count=1 ./...` passed across all packages.
 - **Doc alignment & ADR 0006 (`m3-engine-happy`):**
   - Restored Go-specific rules in `AGENTS.md` and added build/run/test commands.
@@ -21,12 +26,11 @@
 
 ## Next
 
-1. Review & merge the rollup PR (`m4a-rollup-fix` → `main`) to land PRs #4–#6 and the cancel-after-success fix on `main`.
-2. **M4b (plan awaiting approval):** `ledger_append` (`Reconcilable`), `Reconcile` with backoff → `NeedsAttention`, persisted `needs_attention` event visible after restart and in `inspect`, `engine.Resolve` + CLI, retryable `ToolCallFinished` retry loop.
-5. **M4c:** `internal/failpoint` hooks + subprocess crash matrix + 5-minute fuzz soak.
-6. **Before freezing log v1:** record provider-returned model ID on `LLMResponded` and `tool_version` on `ToolCallIntended`/`RequestedToolCall`.
-7. **M5:** implement secret redaction (ADR 0006) before Anthropic adapter, YAML config, `resume`, `ls`, `resolve`.
-8. **M6–M8:** replay (verify + exact + changed) & fork & hash diff (+ later `Broken`/`Changed`/`Same` layer), `stats`/benchmarks/demo, tool-call rules & rule-decision events (M8).
+1. Review & merge the **M4b PR** (`m4b-recovery-resolve` → `main`).
+2. **M4c:** `internal/failpoint` hooks + subprocess crash matrix + 5-minute fuzz soak.
+3. **Before freezing log v1:** record provider-returned model ID on `LLMResponded` and `tool_version` on `ToolCallIntended`/`RequestedToolCall`.
+4. **M5:** implement secret redaction (ADR 0006) before Anthropic adapter, YAML config, `resume`, `ls`, `resolve`.
+5. **M6–M8:** replay (verify + exact + changed) & fork & hash diff (+ later `Broken`/`Changed`/`Same` layer), `stats`/benchmarks/demo, tool-call rules & rule-decision events (M8).
 
 ## Open questions
 

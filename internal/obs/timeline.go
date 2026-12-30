@@ -116,6 +116,13 @@ func BuildTimeline(envs []events.Envelope) ([]Entry, error) {
 			e.CallID = p.CallID
 			e.Summary = fmt.Sprintf("call=%s decision=%s", p.CallID, p.Decision)
 
+		case events.RunNeedsAttention:
+			p, err := events.DecodePayload[events.RunNeedsAttentionPayload](env)
+			if err != nil {
+				return nil, err
+			}
+			e.Summary = fmt.Sprintf("calls=[%s] reason=%q", strings.Join(p.CallIDs, ","), trunc(p.Reason, 60))
+
 		case events.ForkPoint:
 			p, err := events.DecodePayload[events.ForkPointPayload](env)
 			if err != nil {
